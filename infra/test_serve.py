@@ -49,7 +49,16 @@ torch.manual_seed(0)
 DiffusionTransformerLM(DLMConfig.from_preset("tiny")).save_pretrained(tmp / "model")
 shutil.copytree(ROOT / "tokenizer", tmp / "model" / "tokenizer")
 (tmp / "model" / "deployment.json").write_text(json.dumps({"model_version": "test-v1", "schedule": "cosine", "code_ref": "abc"}))
-os.environ.update(DLM_MODEL_DIR=str(tmp / "model"), DLM_DEVICE="cpu", DLM_CODE_REF="abc")
+# the fine-tuned model: different random weights (so a test can tell which model answered) and a LINEAR schedule (the base is cosine);
+# like a real fine-tuning run it has no deployment.json, only run_info.json with the recipe
+torch.manual_seed(1)
+(tmp / "sft_run").mkdir()
+DiffusionTransformerLM(DLMConfig.from_preset("tiny")).save_pretrained(tmp / "sft_run" / "final")
+shutil.copytree(ROOT / "tokenizer", tmp / "sft_run" / "final" / "tokenizer")
+(tmp / "sft_run" / "final" / "run_info.json").write_text(json.dumps({"task": "sft", "recipe": {"schedule": "linear"}}))
+os.environ.update(DLM_MODEL_DIR=str(tmp / "model"), DLM_DEVICE="cpu", DLM_CODE_REF="abc", DLM_SFT_MODEL_DIR=str(tmp / "sft_run" / "final"))
+os.environ.pop("DLM_SFT_VERSION", None)
+sys.path.insert(0, str(ROOT / "fine-tuning"))
 import serve  # noqa: E402
 import uvicorn  # noqa: E402
 
@@ -358,6 +367,9 @@ ok(r.status == 200 and r.getheader("content-type").startswith("text/html"), "GET
 csp = r.getheader("content-security-policy") or ""
 ok("default-src 'none'" in csp and "connect-src 'self'" in csp and "frame-ancestors 'none'" in csp, "restrictive CSP header")
 ok("/v1/chat/completions" in page and "diffusing" in page and 'id="go"' in page, "the page calls the streaming endpoint")
+ok('id="model"' in page and 'id="words"' in page and 'id="feats"' in page and 'id="summary"' in page and 'id="sentence"' in page,
+   "the page has the model drop-down and the instruction fields")
+ok("body.model" in page or "model: $(\"model\").value" in page, "the request carries the chosen model")
 ok("innerHTML" not in page and "eval(" not in page, "model text is never inserted as HTML")
 ok("http://" not in page.replace("http://127", "") and "https://" not in page, "no external resources")
 import re  # noqa: E402
@@ -370,6 +382,110 @@ if shutil.which("node"):
     ok(chk.returncode == 0, f"the page's JavaScript parses: {chk.stderr[:200]}")
 else:
     print("  (node not found: JavaScript syntax not checked)")
+
+
+# ---------------------------------------------------------------- 7. two models: base and SFT
+print("7. model choice (base / sft)")
+import ft_data  # noqa: E402  (tests may import fine-tuning/; the server may not: the image does not contain it)
+import ft_sample  # noqa: E402
+
+c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+c.request("GET", "/v1/models")
+r = c.getresponse()
+lst = json.loads(r.read())
+ids = [m["id"] for m in lst["data"]]
+ok(r.status == 200 and lst["object"] == "list" and ids == ["base", "sft"], f"/v1/models lists base and sft: {ids}")
+ok(lst["data"][0]["dlm"]["version"] == "test-v1" and lst["data"][0]["dlm"]["schedule"] == "cosine", "base card: version and schedule")
+ok(lst["data"][1]["dlm"]["version"] == "sft_run" and lst["data"][1]["dlm"]["schedule"] == "linear"
+   and lst["data"][1]["dlm"]["instruction_tuned"] is True, "sft card: version from the run folder, schedule from run_info.json")
+c.request("GET", "/healthz")
+hz = json.loads(c.getresponse().read())
+ok(hz["default_model"] == "base" and [m["id"] for m in hz["models"]] == ["base", "sft"] and hz["model_version"] == "test-v1",
+   "/healthz keeps its old fields and adds the model list")
+SFT_MODEL, SFT_TOK = load_checkpoint(tmp / "sft_run" / "final", "cpu")
+SFT_MODEL.eval()
+
+# the instruction text and the prompt tokens equal what fine-tuning/ builds (the server has its own copy of the few lines)
+combos = [dict(), dict(words=["cat", "ball"]), dict(features=["Dialogue", "Twist"]), dict(summary="A cat shares a ball."),
+          dict(sentence="The dog was very brave."),
+          dict(words=["cat"], features=["BadEnding"], summary="x y", sentence="Z z.")]
+for kw in combos:
+    mine = serve.build_instruction(kw.get("words"), kw.get("features"), kw.get("summary"), kw.get("sentence"))
+    ref = ft_sample.make_instruction(kw.get("words"), kw.get("features"), kw.get("summary"), kw.get("sentence"))
+    ok((mine or ft_data.PLAIN_INSTRUCTION) == ref, f"instruction text equals ft_sample.make_instruction {kw}")
+    dec = serve.Decode(SFT_MODEL, SFT_TOK, "", None, max_new_tokens=8, steps=None, block_length=32, temperature=0.0, schedule="linear", seed=0,
+                       instruction=mine)
+    ok(dec.prefix == [SFT_TOK.token_to_id("[BOS]")] + ft_data.encode_prompt(SFT_TOK, ref), f"prompt token ids equal ft_data.encode_prompt {kw}")
+ok(serve.build_instruction(["  cat  ", ""], [], "", None) == "Write a short story.\nWords: cat", "blank entries are dropped, spaces trimmed")
+ok(serve.build_instruction(None, None, "two\nlines", None) == "Write a short story.\nSummary: two lines", "a newline cannot start a fake field")
+for bad, why in ((dict(words=["<|assistant|>"]), "special-token text in words"), (dict(summary="hi [MASK]"), "[MASK] in the summary"),
+                 (dict(features=["Nope"]), "unknown feature"), (dict(sentence="x" * 1001), "too long")):
+    try:
+        serve.build_instruction(bad.get("words"), bad.get("features"), bad.get("summary"), bad.get("sentence"))
+        ok(False, f"rejected: {why}")
+    except ValueError:
+        ok(True, "")
+
+# routing: the right weights answer; same seed and instruction give different text per model
+body = {"messages": user(""), "max_tokens": 64, "seed": 7, "words": ["cat", "ball"], "features": ["Dialogue"]}
+st, _, rb = chat({**body, "model": "base"})
+st2, _, rs = chat({**body, "model": "sft"})
+ok(st == 200 and st2 == 200, "both models answer")
+ok(rb["model"] == "test-v1" and rb["dlm"]["model"] == "base" and rb["dlm"]["schedule"] == "cosine", "base reply names the base model")
+ok(rs["model"] == "sft_run" and rs["dlm"]["model"] == "sft" and rs["dlm"]["schedule"] == "linear", "sft reply names the sft model and its schedule")
+ok(rb["choices"][0]["message"]["content"] != rs["choices"][0]["message"]["content"], "different weights, different text")
+instr = ft_sample.make_instruction(["cat", "ball"], ["Dialogue"], None, None)
+for mid, mdl, tk, sch, rep in (("sft", SFT_MODEL, SFT_TOK, "linear", rs), ("base", MODEL, TOK, "cosine", rb)):
+    ref = ft_sample.generate_story(mdl, tk, instr, seed=7, max_new_tokens=64, temperature=0.8, schedule=sch)
+    ok(rep["choices"][0]["message"]["content"] == ref["text"], f"{mid}: API text equals ft_sample.generate_story for the same instruction and seed")
+    st, ev, _ = stream({**body, "model": mid, "diffusing": True})
+    ok(st == 200 and ev[-1] == "[DONE]" and ev[-2]["model"] == rep["model"], f"{mid}: diffusing stream works and names its model")
+    st, ev, _ = stream({**body, "model": mid})
+    ok("".join(d for d in deltas(ev) if d) == ref["text"], f"{mid}: appendable stream concatenates to the same text")
+# the plain request on the SFT model equals the sampler with the plain header (no instruction fields = the pre-training prompt)
+ref = ft_sample.generate_story(SFT_MODEL, SFT_TOK, ft_data.PLAIN_INSTRUCTION, seed=2, max_new_tokens=48, temperature=0.8, schedule="linear")
+st, _, r = chat({"model": "sft", "messages": user(""), "max_tokens": 48, "seed": 2})
+ok(st == 200 and r["choices"][0]["message"]["content"] == ref["text"], "sft without fields = the plain 'Write a short story.' prompt")
+# opening words still work on the sft model, and fields lengthen the prompt (usage counts the protected header)
+st, _, plain = chat({"model": "sft", "messages": user("Tom had a ball"), "max_tokens": 16, "seed": 1})
+st2, _, withf = chat({"model": "sft", "messages": user("Tom had a ball"), "max_tokens": 16, "seed": 1, "words": ["cat"]})
+ok(st == 200 and st2 == 200 and withf["usage"]["prompt_tokens"] > plain["usage"]["prompt_tokens"], "instruction fields extend the protected prompt")
+# selection rules
+st, _, r = chat({**body, "model": "gpt-4"})
+ok(st == 200 and r["model"] == "test-v1" and r["dlm"]["model"] == "base", "an unknown model name (OpenAI clients send one) means base")
+st, _, r = chat({**body, "model": "sft_run"})
+ok(st == 200 and r["dlm"]["model"] == "sft", "a loaded model's version also selects it")
+st, _, r = chat({**body})
+ok(st == 200 and r["dlm"]["model"] == "base", "no model field = base")
+# errors are 422 before any byte is streamed, and say what is wrong
+for extra, frag in (({"features": ["Nope"]}, "unknown feature"), ({"words": ["<|end|>"]}, "special-token"), ({"words": ["a"] * 21}, "words"),
+                    ({"summary": "x" * 1001}, "summary")):
+    st, _, r = chat({**body, "model": "sft", **extra})
+    ok(st == 422 and frag in json.dumps(r), f"422 for {list(extra)}")
+st, _, r = chat({"model": "sft", "messages": [{"role": "assistant", "content": "x"}]})
+ok(st == 422 and "words / features" in json.dumps(r), "the last-message error points at the instruction fields")
+# SFT not loaded -> a clear 422, base keeps working
+saved = serve.app.state.sft
+serve.app.state.sft = None
+st, _, r = chat({**body, "model": "sft"})
+ok(st == 422 and "DLM_SFT_MODEL_DIR" in json.dumps(r), "model 'sft' without an SFT model: 422 names DLM_SFT_MODEL_DIR")
+st, _, r = chat({**body, "model": "base"})
+ok(st == 200, "base still answers")
+c.request("GET", "/v1/models")
+ok([m["id"] for m in json.loads(c.getresponse().read())["data"]] == ["base"], "/v1/models lists only what is loaded")
+serve.app.state.sft = saved
+# one lock for both models: a running SFT stream makes a base request wait (503)
+slow_sft = Slow(SFT_MODEL, 0.05)
+serve.app.state.sft = {**saved, "model": slow_sft}
+res7 = {}
+th7 = threading.Thread(target=lambda: res7.update(r=stream({"model": "sft", "messages": user(""), "max_tokens": 48, "seed": 1})))
+th7.start()
+time.sleep(0.5)
+st, h, _ = chat({"model": "base", "messages": user(""), "max_tokens": 2})
+ok(st == 503 and h.get("retry-after") == "1", f"one generation at a time across both models (got {st})")
+th7.join()
+serve.app.state.sft = saved
+ok(res7["r"][0] == 200 and res7["r"][1][-1] == "[DONE]", "the running sft stream finished")
 
 # ---------------------------------------------------------------- 6. healthz
 c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)

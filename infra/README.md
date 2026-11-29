@@ -99,6 +99,36 @@ the AMI, ECR login, image pull), the S3 download with the instance role, running
 | `GET /healthz` | readiness, model version, schedule, device |
 | `POST /generate` | the original blocking endpoint (unchanged; `gpu.sh smoke` uses it) |
 | `POST /v1/chat/completions` | OpenAI-compatible, modelled on Inception's Mercury API; blocking, streamed, or "diffusing" |
+| `GET /v1/models` | the loaded models: `base` (pre-trained) and, when configured, `sft` (instruction-tuned) |
+| `GET /demo` | browser page with a **Model drop-down** (base / SFT), the instruction fields and the denoising animation |
+
+### Base and fine-tuned (SFT) model, locally
+
+```bash
+cd DLM
+.venv/bin/python infra/run_local.py --base checkpoints/hub_linear_step21000 --sft <run>/final      # then open http://127.0.0.1:8000/demo
+.venv/bin/python infra/run_local.py --base bitlabsdb/dlm-tinystories-36m --sft bitlabsdb/dlm-tinystories-36m-instruct   # Hub ids (HF_TOKEN for private repos)
+```
+
+`--base` / `--sft` take a checkpoint folder or a Hub repo id; `--device cpu|mps|cuda` (default cpu), `--port` (8000). It binds to 127.0.0.1.
+Without `--sft` only the base model is served and the drop-down shows the SFT option as "not loaded". Environment variables (what
+`run_local.py` sets, and what the AWS container reads): `DLM_MODEL_DIR` (base, needs `deployment.json` unless `DLM_LOCAL=1`),
+`DLM_SFT_MODEL_DIR` (optional; `deployment.json` optional, the schedule then comes from the folder's `run_info.json`),
+`DLM_SFT_VERSION` (the SFT model's version string; default: the run folder's name).
+
+Choose the model with the request field `model`: `"base"` or `"sft"` (or a loaded model's version). Any other name (OpenAI clients always send one)
+means base; `"sft"` without an SFT model is a 422. The reply's `model` is the version of the model that answered and `dlm.model` is `base` or `sft`.
+Instruction fields (extensions, accepted by both models, but only the SFT model was trained to use them; the base model mostly ignores them):
+`words` (list), `features` (list of Dialogue, Twist, MoralValue, BadEnding, Foreshadowing, Conflict), `summary`, `sentence`. They build the
+prompt `Write a short story.` + `Words: ...` / `Features: ...` / `Summary: ...` / `Random sentence: ...`, exactly as `fine-tuning/ft_sample.py`
+does (parity is tested). `messages[-1].content` stays the opening words of the story.
+
+```bash
+curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"sft","messages":[{"role":"user","content":""}],"words":["cat","ball"],"features":["Dialogue"],"seed":3}'
+```
+
+Same seed and fields with `"model":"base"` is the comparison the control evaluation makes. One generation runs at a time across both models (a second request gets 503).
 
 `/v1/chat/completions` request fields: `messages` (the **last** one must be `user`; its text is the opening words of the Story, empty
 means a Story from scratch; earlier messages are ignored), `max_completion_tokens` or `max_tokens` (default 128, at most 480),
@@ -138,6 +168,9 @@ Tests (real uvicorn server in a thread, random-weight tiny model, scripted stub 
 Not tested: a real client library (the OpenAI SDK), a real GPU, the real checkpoint, or a proxy/ingress that buffers SSE.
 
 ## Known limits
+- **The SFT model is not wired into the AWS path yet.** The container's entrypoint downloads and verifies only the base release (`DLM_MODEL_URI`);
+  `DLM_SFT_MODEL_DIR` works when the folder exists in the container, but nothing uploads or verifies an SFT release in S3.
+
 
 - One generation at a time (a second concurrent request gets `503`); no HTTPS, no login (private, tunnel-only access).
 - Streaming sends text as it becomes final, not word by word, and the base model does not follow instructions: the last user message

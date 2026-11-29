@@ -17,8 +17,8 @@ from _check import check, exit_with  # noqa: E402
 FT = _path.FT_DIR
 ROOT = _path.DLM_ROOT
 expected = ["README.md", "PLAN.md", "requirements-ft.txt", ".gitignore", "_path.py", "ft_parse.py", "ft_data.py", "ft_train.py",
-            "ft_lora.py", "ft_sample.py", "ft_eval.py", "run_ft.py", "sft_colab.ipynb",
-            "tests/test_ft_parse.py", "tests/test_ft_data.py", "tests/test_ft_train.py", "tests/test_ft_eval.py", "tests/test_ft_layout.py"]
+            "ft_lora.py", "ft_sample.py", "ft_eval.py", "ft_publish.py", "run_ft.py", "sft_colab.ipynb",
+            "tests/test_ft_parse.py", "tests/test_ft_data.py", "tests/test_ft_train.py", "tests/test_ft_eval.py", "tests/test_ft_publish.py", "tests/test_ft_layout.py"]
 for f in expected:
     check((FT / f).is_file(), f"missing {f}")
 

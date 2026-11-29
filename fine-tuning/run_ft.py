@@ -5,6 +5,7 @@
     python fine-tuning/run_ft.py train --init-from <pretrained> [--steps 3000 --lr 3e-5 --lora-r 0 ...]
     python fine-tuning/run_ft.py generate --ckpt <run>/final --words cat,ball --features Dialogue --n 3
     python fine-tuning/run_ft.py eval --base <pretrained> --sft <run>/final      base vs SFT control metrics
+    python fine-tuning/run_ft.py publish --run <run> [--repo-id bitlabsdb/dlm-tinystories-36m-instruct] [--dry-run]   push to the Hub (private)
     python fine-tuning/run_ft.py test                              offline tests (fine-tuning/tests)
 
 Run from DLM/ with the venv, e.g. `.venv/bin/python fine-tuning/run_ft.py test`. Everything after the command is passed on:
@@ -24,7 +25,7 @@ FT_DIR = _path.FT_DIR
 DLM_ROOT = _path.DLM_ROOT
 HF_REPO = "roneneldan/TinyStoriesInstruct"
 RAW = {"train": "TinyStories-Instruct-train.txt", "valid": "TinyStories-Instruct-valid.txt"}
-TESTS = ("test_ft_parse.py", "test_ft_data.py", "test_ft_train.py", "test_ft_eval.py", "test_ft_layout.py")
+TESTS = ("test_ft_parse.py", "test_ft_data.py", "test_ft_train.py", "test_ft_eval.py", "test_ft_publish.py", "test_ft_layout.py")
 
 
 def fetch_raw(split: str, override: Path | None) -> Path:
@@ -145,6 +146,9 @@ def main(argv: list[str]) -> int:
         return generate_main(rest)
     if cmd == "eval":
         from ft_eval import main as run
+        return run(rest)
+    if cmd == "publish":
+        from ft_publish import main as run
         return run(rest)
     if cmd == "test":
         return run_tests()

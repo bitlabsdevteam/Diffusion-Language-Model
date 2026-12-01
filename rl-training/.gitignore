@@ -1,0 +1,6 @@
+data/
+checkpoints/
+runs/
+reports/
+__pycache__/
+*.pyc

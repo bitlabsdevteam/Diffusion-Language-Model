@@ -9,6 +9,8 @@ REGISTRY="@@REGISTRY@@"
 IMAGE="@@IMAGE@@"
 MODEL_URI="@@MODEL_URI@@"
 MODEL_VERSION="@@MODEL_VERSION@@"
+SFT_MODEL_URI="@@SFT_MODEL_URI@@"
+RL_MODEL_URI="@@RL_MODEL_URI@@"
 DTYPE="@@DTYPE@@"
 
 # SSM agent: normally running on the DLAMI; Ubuntu ships it as a snap.
@@ -29,7 +31,7 @@ docker pull "$IMAGE" || { echo "FATAL: image pull failed"; exit 1; }
 docker rm -f dlm-api >/dev/null 2>&1 || true
 docker run -d --name dlm-api --restart unless-stopped --gpus all \
   --publish 127.0.0.1:8000:8000 \
-  -e DLM_MODEL_URI="$MODEL_URI" -e MODEL_VERSION="$MODEL_VERSION" -e DLM_DTYPE="$DTYPE" -e AWS_REGION="$REGION" \
+  -e DLM_MODEL_URI="$MODEL_URI" -e MODEL_VERSION="$MODEL_VERSION" -e DLM_SFT_MODEL_URI="$SFT_MODEL_URI" -e DLM_RL_MODEL_URI="$RL_MODEL_URI" -e DLM_DTYPE="$DTYPE" -e AWS_REGION="$REGION" \
   --log-opt max-size=10m --log-opt max-file=3 \
   "$IMAGE" || { echo "FATAL: docker run failed"; exit 1; }
 echo "bootstrap done $(date -u +%FT%TZ): container dlm-api started (model download and load continue inside it)"

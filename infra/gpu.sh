@@ -7,11 +7,15 @@
 #   infra/gpu.sh tunnel                SSM port forward: localhost:$LOCAL_PORT -> the instance's API (Ctrl-C to close)
 #   infra/gpu.sh smoke                 tunnel + wait for /healthz + one /generate, then close the tunnel
 #   infra/gpu.sh stop | start          stop GPU billing (keeps the disk) / resume
-#   infra/gpu.sh model                 validate LOCAL_MODEL_DIR and upload it as release MODEL_VERSION
+#   infra/gpu.sh model                 validate LOCAL_MODEL_DIR / SFT_LOCAL_MODEL_DIR / RL_LOCAL_MODEL_DIR and upload each as its release
+#   infra/gpu.sh restart               restart the API container (it re-downloads and re-verifies every release: add a model later)
 #   infra/gpu.sh down [--delete-models] [--yes]
 #
 # Settings (environment): AWS_REGION (ap-northeast-3), INSTANCE_TYPE (g4dn.xlarge), VOLUME_GB (100), MODEL_VERSION,
 # LOCAL_MODEL_DIR, DLM_SCHEDULE, DLM_DTYPE (fp32|fp16), MODEL_BUCKET, LOCAL_PORT (18000), SUBNET_ID.
+# Extra models for the demo drop-down (optional): SFT_MODEL_VERSION / SFT_LOCAL_MODEL_DIR / SFT_DLM_SCHEDULE and RL_MODEL_VERSION /
+# RL_LOCAL_MODEL_DIR / RL_DLM_SCHEDULE. A version without a local dir is a release that is (or will be) in S3: `up` bakes its name into
+# the container, which skips it until it is published and `model` + `restart` then add it without recreating the instance.
 # Credentials: AWS_PROFILE / AWS_ACCESS_KEY_ID if already set, else the `## aws_deployer_key` section of
 # AWS_credential.md (git-ignored). Values are never printed, never passed on a command line, never written anywhere.
 # Bash 3.2 compatible (macOS). No `set -x`: it would print credentials.
@@ -34,6 +38,8 @@ LOCAL_PORT="${LOCAL_PORT:-18000}"
 MODEL_VERSION="${MODEL_VERSION:-}"
 LOCAL_MODEL_DIR="${LOCAL_MODEL_DIR:-}"
 DLM_SCHEDULE="${DLM_SCHEDULE:-}"
+SFT_MODEL_VERSION="${SFT_MODEL_VERSION:-}"; SFT_LOCAL_MODEL_DIR="${SFT_LOCAL_MODEL_DIR:-}"; SFT_DLM_SCHEDULE="${SFT_DLM_SCHEDULE:-}"
+RL_MODEL_VERSION="${RL_MODEL_VERSION:-}";   RL_LOCAL_MODEL_DIR="${RL_LOCAL_MODEL_DIR:-}";   RL_DLM_SCHEDULE="${RL_DLM_SCHEDULE:-}"
 DLM_DTYPE="${DLM_DTYPE:-fp32}"
 MODEL_BUCKET="${MODEL_BUCKET:-}"
 SUBNET_ID="${SUBNET_ID:-}"
@@ -88,7 +94,7 @@ load_credentials() {
   export AWS_ACCESS_KEY_ID="$key" AWS_SECRET_ACCESS_KEY="$secret"
 }
 
-ACCOUNT_ID=""; REGISTRY=""; IMAGE_REPO=""; BUCKET=""; BUCKET_GIVEN=0; MODEL_URI=""
+ACCOUNT_ID=""; REGISTRY=""; IMAGE_REPO=""; BUCKET=""; BUCKET_GIVEN=0; MODEL_URI=""; SFT_MODEL_URI=""; RL_MODEL_URI=""
 init_aws() {
   command -v aws >/dev/null || die "aws CLI not found"
   command -v jq  >/dev/null || die "jq not found"
@@ -101,6 +107,11 @@ init_aws() {
   if [ -n "$MODEL_BUCKET" ]; then BUCKET="$MODEL_BUCKET"; BUCKET_GIVEN=1
   else BUCKET="dlm-gpu-models-${ACCOUNT_ID}-${AWS_REGION}"; BUCKET_GIVEN=0; fi
   MODEL_URI="s3://${BUCKET}/models/tinystories/${MODEL_VERSION}"
+  [ -z "$SFT_MODEL_VERSION" ] || SFT_MODEL_URI="s3://${BUCKET}/models/tinystories/${SFT_MODEL_VERSION}"
+  [ -z "$RL_MODEL_VERSION" ]  || RL_MODEL_URI="s3://${BUCKET}/models/tinystories/${RL_MODEL_VERSION}"
+  [ "$SFT_MODEL_VERSION" != "$MODEL_VERSION" ] || [ -z "$SFT_MODEL_VERSION" ] || die "SFT_MODEL_VERSION must differ from MODEL_VERSION"
+  [ "$RL_MODEL_VERSION" != "$MODEL_VERSION" ] || [ -z "$RL_MODEL_VERSION" ] || die "RL_MODEL_VERSION must differ from MODEL_VERSION"
+  [ "$RL_MODEL_VERSION" != "$SFT_MODEL_VERSION" ] || [ -z "$RL_MODEL_VERSION" ] || die "RL_MODEL_VERSION must differ from SFT_MODEL_VERSION"
 }
 
 # ---------------------------------------------------------------- network (default VPC only)
@@ -168,7 +179,7 @@ ensure_bucket() {
   aws s3api put-bucket-tagging --bucket "$BUCKET" --tagging "TagSet=[{Key=Project,Value=$PROJECT_TAG}]"
 }
 
-release_present() { aws s3api head-object --bucket "$BUCKET" --key "models/tinystories/${MODEL_VERSION}/deployment.json" >/dev/null 2>&1; }
+release_present() { aws s3api head-object --bucket "$BUCKET" --key "models/tinystories/${1:-$MODEL_VERSION}/deployment.json" >/dev/null 2>&1; }
 release_code_ref() { aws s3 cp "$MODEL_URI/deployment.json" - 2>/dev/null | jq -r '.code_ref' 2>/dev/null || true; }
 
 purge_bucket() {
@@ -253,12 +264,11 @@ ensure_ecr() {
 }
 
 # ---------------------------------------------------------------- model release
-cmd_model() {
-  [ -n "$MODEL_VERSION" ]   || die "Set MODEL_VERSION (a unique release name, e.g. cosine-step25000-v1)"
-  [ -n "$LOCAL_MODEL_DIR" ] || die "Set LOCAL_MODEL_DIR to the trained run's final/ (or exported) folder"
-  [ -d "$LOCAL_MODEL_DIR" ] || die "$LOCAL_MODEL_DIR is not a directory"
-  if release_present; then
-    log "model release $MODEL_VERSION: already in S3 (releases are immutable; use a new MODEL_VERSION to publish another)"
+publish_release() {  # version local_dir schedule label : validate a trained folder and upload it as an immutable release
+  local version="$1" dir="$2" schedule="$3" label="$4" uri="s3://${BUCKET}/models/tinystories/$1"
+  [ -d "$dir" ] || die "$dir is not a directory"
+  if release_present "$version"; then
+    log "$label release $version: already in S3 (releases are immutable; use a new version name to publish another)"
     return 0
   fi
   if [ -n "$(git -C "$REPO" status --porcelain -- dlm run.py)" ] && [ "${ALLOW_DIRTY:-0}" != 1 ]; then
@@ -267,14 +277,30 @@ cmd_model() {
   local code_ref art
   code_ref="$(git -C "$REPO" rev-parse HEAD)"
   mktmp; art="$MKTMP"
-  log "model release $MODEL_VERSION: validating $LOCAL_MODEL_DIR (code $code_ref)"
+  log "$label release $version: validating $dir (code $code_ref)"
   local sched=()
-  [ -z "$DLM_SCHEDULE" ] || sched=(--schedule "$DLM_SCHEDULE")
-  "$PYTHON_BIN" "$HERE/prepare_artifact.py" --source "$LOCAL_MODEL_DIR" --target "$art" \
-      --model-version "$MODEL_VERSION" --code-ref "$code_ref" ${sched[@]+"${sched[@]}"}
-  log "model release $MODEL_VERSION: uploading to $MODEL_URI (deployment.json last)"
-  aws s3 sync "$art/" "$MODEL_URI/" --exclude deployment.json --only-show-errors
-  aws s3 cp "$art/deployment.json" "$MODEL_URI/deployment.json" --only-show-errors
+  [ -z "$schedule" ] || sched=(--schedule "$schedule")
+  "$PYTHON_BIN" "$HERE/prepare_artifact.py" --source "$dir" --target "$art" \
+      --model-version "$version" --code-ref "$code_ref" ${sched[@]+"${sched[@]}"}
+  log "$label release $version: uploading to $uri (deployment.json last)"
+  aws s3 sync "$art/" "$uri/" --exclude deployment.json --only-show-errors
+  aws s3 cp "$art/deployment.json" "$uri/deployment.json" --only-show-errors
+}
+
+publish_extras() {  # the SFT and RL releases that have a local folder (a version alone is just a name the container waits for)
+  [ -z "$SFT_LOCAL_MODEL_DIR" ] || { [ -n "$SFT_MODEL_VERSION" ] || die "Set SFT_MODEL_VERSION with SFT_LOCAL_MODEL_DIR"
+    publish_release "$SFT_MODEL_VERSION" "$SFT_LOCAL_MODEL_DIR" "$SFT_DLM_SCHEDULE" "SFT"; }
+  [ -z "$RL_LOCAL_MODEL_DIR" ] || { [ -n "$RL_MODEL_VERSION" ] || die "Set RL_MODEL_VERSION with RL_LOCAL_MODEL_DIR"
+    publish_release "$RL_MODEL_VERSION" "$RL_LOCAL_MODEL_DIR" "$RL_DLM_SCHEDULE" "RL"; }
+}
+
+cmd_model() {
+  [ -n "$LOCAL_MODEL_DIR$SFT_LOCAL_MODEL_DIR$RL_LOCAL_MODEL_DIR" ] || die "Nothing to upload: set LOCAL_MODEL_DIR (with MODEL_VERSION) and/or SFT_/RL_LOCAL_MODEL_DIR (with their versions)"
+  if [ -n "$LOCAL_MODEL_DIR" ]; then
+    [ -n "$MODEL_VERSION" ] || die "Set MODEL_VERSION (a unique release name, e.g. cosine-step25000-v1)"
+    publish_release "$MODEL_VERSION" "$LOCAL_MODEL_DIR" "$DLM_SCHEDULE" "base"
+  fi
+  publish_extras
 }
 
 # ---------------------------------------------------------------- image (linux/amd64: the Mac is arm64, the T4 host is x86_64)
@@ -320,6 +346,7 @@ render_userdata() {  # prints the path of the rendered file
   tpl="$(cat "$HERE/bootstrap.sh.tpl")"
   tpl="${tpl//@@REGION@@/$AWS_REGION}"; tpl="${tpl//@@REGISTRY@@/$REGISTRY}"; tpl="${tpl//@@IMAGE@@/$IMAGE_URI}"
   tpl="${tpl//@@MODEL_URI@@/$MODEL_URI}"; tpl="${tpl//@@MODEL_VERSION@@/$MODEL_VERSION}"; tpl="${tpl//@@DTYPE@@/$DLM_DTYPE}"
+  tpl="${tpl//@@SFT_MODEL_URI@@/$SFT_MODEL_URI}"; tpl="${tpl//@@RL_MODEL_URI@@/$RL_MODEL_URI}"
   mktmp; out="$MKTMP/user-data.sh"; printf '%s\n' "$tpl" > "$out"
   USERDATA_FILE="$out"
 }
@@ -409,13 +436,16 @@ cmd_up() {
   log "Tear-up plan: account $ACCOUNT_ID, region $AWS_REGION"
   note "creates (tagged Project=$PROJECT_TAG): S3 bucket (if none given), IAM role + instance profile, ECR repository,"
   note "security group (no inbound), and one $INSTANCE_TYPE instance with ${VOLUME_GB} GiB gp3 in the default VPC."
-  note "model release: $MODEL_VERSION   dtype: $DLM_DTYPE"
+  note "model releases: base ${MODEL_VERSION}, SFT ${SFT_MODEL_VERSION:-none}, RL ${RL_MODEL_VERSION:-none}   dtype: $DLM_DTYPE"
   note "The instance bills per second while it runs (g4dn.xlarge is about \$0.5-0.8/hour depending on region; check your region's price)."
   note "'infra/gpu.sh stop' ends GPU billing; 'infra/gpu.sh down' removes everything."
   confirm "Create these resources?"
   ensure_bucket; ensure_iam; ensure_ecr; ensure_sg
-  [ -z "$LOCAL_MODEL_DIR" ] || cmd_model
+  if [ -n "$LOCAL_MODEL_DIR" ]; then publish_release "$MODEL_VERSION" "$LOCAL_MODEL_DIR" "$DLM_SCHEDULE" "base"; fi
+  publish_extras
   release_present || die "No model release $MODEL_VERSION in s3://$BUCKET. Set LOCAL_MODEL_DIR and rerun."
+  [ -z "$SFT_MODEL_VERSION" ] || release_present "$SFT_MODEL_VERSION" || note "SFT release $SFT_MODEL_VERSION is not in S3 yet: the server starts without it until it is published (model + restart)"
+  [ -z "$RL_MODEL_VERSION" ]  || release_present "$RL_MODEL_VERSION"  || note "RL release $RL_MODEL_VERSION is not in S3 yet: the server starts without RL_model until it is published (model + restart)"
   build_and_push
   find_instance
   if [ -n "$INSTANCE_ID" ]; then
@@ -457,6 +487,18 @@ cmd_stop() {
   log "instance $INSTANCE_ID: stopping (GPU billing ends; the ${VOLUME_GB} GiB disk keeps billing)"
   aws ec2 stop-instances --instance-ids "$INSTANCE_ID" >/dev/null
   aws ec2 wait instance-stopped --instance-ids "$INSTANCE_ID"
+}
+
+cmd_restart() {  # restart the API container through SSM Run Command: it re-downloads and re-verifies every release at start
+  init_aws; find_instance
+  [ "$INSTANCE_STATE" = running ] || die "No running instance (state: ${INSTANCE_STATE:-none})"
+  local cid
+  cid="$(aws ssm send-command --instance-ids "$INSTANCE_ID" --document-name AWS-RunShellScript \
+      --parameters 'commands=["docker restart dlm-api"]' --query Command.CommandId --output text)" \
+    || die "ssm:SendCommand failed (permissions, or the SSM agent is not registered yet)"
+  log "restarting dlm-api on $INSTANCE_ID (command $cid)"
+  aws ssm wait command-executed --command-id "$cid" --instance-id "$INSTANCE_ID" || warn "the restart command did not report success; check 'docker logs dlm-api' on the instance"
+  log "restarted. The container re-downloads the releases and loads the models (a minute or two), then: infra/gpu.sh smoke"
 }
 
 ssm_forward() {  # runs in the foreground
@@ -582,6 +624,7 @@ main() {
     stop) cmd_stop "$@";;
     start) cmd_start "$@";;
     model) init_aws; ensure_bucket; cmd_model;;
+    restart) cmd_restart "$@";;
     down) cmd_down "$@";;
     ""|-h|--help|help) usage;;
     *) usage; die "unknown command: $cmd";;

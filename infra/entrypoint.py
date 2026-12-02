@@ -1,4 +1,5 @@
 """Container entrypoint: fetch the model release from S3 (when DLM_MODEL_URI is set), verify it, start the API.
+Optional extra releases (DLM_SFT_MODEL_URI, DLM_RL_MODEL_URI) are fetched and verified the same way into /model-sft and /model-rl.
 
 The EC2 instance role provides the S3 credentials (IMDSv2, hop limit 2); nothing is stored in the image. `deployment.json` is the release marker
 and carries a SHA-256 per file, so a partial or tampered download stops the container instead of serving.
@@ -63,18 +64,50 @@ def verify(root: Path, expected_version: str | None) -> dict:
     return release
 
 
+# Optional extra models, one release each: (id, URI variable, folder in the container). A release that is not in S3 yet is skipped
+# with a message (so the server can start with base + SFT and gain the RL model later: upload the release, restart the container);
+# a release that is only partly there, or fails its checksums, stops the container.
+EXTRAS = (("sft", "DLM_SFT_MODEL_URI", "/model-sft"), ("rl", "DLM_RL_MODEL_URI", "/model-rl"))
+
+
+def fetch_extra(client, kind: str, uri: str, root: Path) -> bool:
+    """Download and verify one optional release; sets DLM_<KIND>_MODEL_DIR for the server. False when nothing is published there."""
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        n = download(client, uri, root)
+    except FileNotFoundError:
+        print(f"{kind} model: nothing published at {uri} yet, starting without it", flush=True)
+        return False
+    release = verify(root, None)
+    os.environ[f"DLM_{kind.upper()}_MODEL_DIR"] = str(root)
+    print(f"{kind} model: downloaded {n} files, verified release {release['model_version']} (schedule {release['schedule']})", flush=True)
+    return True
+
+
 def main() -> None:
     root = Path(os.environ.get("DLM_MODEL_DIR", "/model"))
     uri = os.environ.get("DLM_MODEL_URI", "")
+    client = None
     if uri:
         import boto3
 
+        client = boto3.client("s3")
         root.mkdir(parents=True, exist_ok=True)
-        n = download(boto3.client("s3"), uri, root)
+        n = download(client, uri, root)
         print(f"downloaded {n} files from {uri}", flush=True)
     release = verify(root, os.environ.get("MODEL_VERSION") or None)
     print(f"verified release {release['model_version']} (schedule {release['schedule']}, "
           f"code {release['code_ref']})", flush=True)
+    for kind, var, folder in EXTRAS:
+        extra_uri = os.environ.get(var, "")
+        if not extra_uri:
+            os.environ.pop(f"DLM_{kind.upper()}_MODEL_DIR", None)  # an inherited path must not outlive its release
+            continue
+        if client is None:
+            import boto3
+
+            client = boto3.client("s3")
+        fetch_extra(client, kind, extra_uri, Path(os.environ.get(f"DLM_{kind.upper()}_DOWNLOAD_DIR", folder)))
     os.execvp("python", ["python", "-m", "uvicorn", "serve:app", "--host", "0.0.0.0",
                          "--port", os.environ.get("PORT", "8000"), "--workers", "1"])
 

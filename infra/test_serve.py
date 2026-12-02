@@ -56,8 +56,17 @@ torch.manual_seed(1)
 DiffusionTransformerLM(DLMConfig.from_preset("tiny")).save_pretrained(tmp / "sft_run" / "final")
 shutil.copytree(ROOT / "tokenizer", tmp / "sft_run" / "final" / "tokenizer")
 (tmp / "sft_run" / "final" / "run_info.json").write_text(json.dumps({"task": "sft", "recipe": {"schedule": "linear"}}))
-os.environ.update(DLM_MODEL_DIR=str(tmp / "model"), DLM_DEVICE="cpu", DLM_CODE_REF="abc", DLM_SFT_MODEL_DIR=str(tmp / "sft_run" / "final"))
+# the RL model: third set of random weights, and an S3-style release (deployment.json) whose code_ref differs from the container's
+# ("abc"): only the base model's code revision is compared, so it must load
+torch.manual_seed(2)
+(tmp / "rl_model").mkdir()
+DiffusionTransformerLM(DLMConfig.from_preset("tiny")).save_pretrained(tmp / "rl_model")
+shutil.copytree(ROOT / "tokenizer", tmp / "rl_model" / "tokenizer")
+(tmp / "rl_model" / "deployment.json").write_text(json.dumps({"model_version": "rl-test-v1", "schedule": "linear", "code_ref": "other-commit"}))
+os.environ.update(DLM_MODEL_DIR=str(tmp / "model"), DLM_DEVICE="cpu", DLM_CODE_REF="abc", DLM_SFT_MODEL_DIR=str(tmp / "sft_run" / "final"),
+                  DLM_RL_MODEL_DIR=str(tmp / "rl_model"))
 os.environ.pop("DLM_SFT_VERSION", None)
+os.environ.pop("DLM_RL_VERSION", None)
 sys.path.insert(0, str(ROOT / "fine-tuning"))
 import serve  # noqa: E402
 import uvicorn  # noqa: E402
@@ -394,13 +403,13 @@ c.request("GET", "/v1/models")
 r = c.getresponse()
 lst = json.loads(r.read())
 ids = [m["id"] for m in lst["data"]]
-ok(r.status == 200 and lst["object"] == "list" and ids == ["base", "sft"], f"/v1/models lists base and sft: {ids}")
+ok(r.status == 200 and lst["object"] == "list" and ids == ["base", "sft", "rl"], f"/v1/models lists base, sft and rl: {ids}")
 ok(lst["data"][0]["dlm"]["version"] == "test-v1" and lst["data"][0]["dlm"]["schedule"] == "cosine", "base card: version and schedule")
 ok(lst["data"][1]["dlm"]["version"] == "sft_run" and lst["data"][1]["dlm"]["schedule"] == "linear"
    and lst["data"][1]["dlm"]["instruction_tuned"] is True, "sft card: version from the run folder, schedule from run_info.json")
 c.request("GET", "/healthz")
 hz = json.loads(c.getresponse().read())
-ok(hz["default_model"] == "base" and [m["id"] for m in hz["models"]] == ["base", "sft"] and hz["model_version"] == "test-v1",
+ok(hz["default_model"] == "base" and [m["id"] for m in hz["models"]] == ["base", "sft", "rl"] and hz["model_version"] == "test-v1",
    "/healthz keeps its old fields and adds the model list")
 SFT_MODEL, SFT_TOK = load_checkpoint(tmp / "sft_run" / "final", "cpu")
 SFT_MODEL.eval()
@@ -472,7 +481,7 @@ ok(st == 422 and "DLM_SFT_MODEL_DIR" in json.dumps(r), "model 'sft' without an S
 st, _, r = chat({**body, "model": "base"})
 ok(st == 200, "base still answers")
 c.request("GET", "/v1/models")
-ok([m["id"] for m in json.loads(c.getresponse().read())["data"]] == ["base"], "/v1/models lists only what is loaded")
+ok([m["id"] for m in json.loads(c.getresponse().read())["data"]] == ["base", "rl"], "/v1/models lists only what is loaded")
 serve.app.state.sft = saved
 # one lock for both models: a running SFT stream makes a base request wait (503)
 slow_sft = Slow(SFT_MODEL, 0.05)
@@ -486,6 +495,65 @@ ok(st == 503 and h.get("retry-after") == "1", f"one generation at a time across 
 th7.join()
 serve.app.state.sft = saved
 ok(res7["r"][0] == 200 and res7["r"][1][-1] == "[DONE]", "the running sft stream finished")
+
+# ---------------------------------------------------------------- 7b. the RL model (RL_model in the demo drop-down)
+print("7b. RL_model")
+def get(path):  # a fresh connection per call: the server closes idle keep-alive connections after 5 s and this section has slow requests
+    cc = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+    cc.request("GET", path)
+    return cc.getresponse().read()
+
+
+rl_card = lst["data"][2]["dlm"]
+ok(rl_card["id"] == "rl" and rl_card["label"] == "RL_model (RL fine-tuned)" and rl_card["instruction_tuned"] is True,
+   f"rl card: label RL_model, instruction trained ({rl_card})")
+ok(rl_card["version"] == "rl-test-v1" and rl_card["schedule"] == "linear", "rl card: version and schedule from its deployment.json")
+RL_MODEL, RL_TOK = load_checkpoint(tmp / "rl_model", "cpu")
+RL_MODEL.eval()
+st, _, rr = chat({**body, "model": "rl"})
+ok(st == 200 and rr["model"] == "rl-test-v1" and rr["dlm"]["model"] == "rl" and rr["dlm"]["schedule"] == "linear", "rl reply names the rl model and its schedule")
+ok(rr["choices"][0]["message"]["content"] not in (rs["choices"][0]["message"]["content"], rb["choices"][0]["message"]["content"]),
+   "rl weights give different text from sft and base (same seed and instruction)")
+ref = ft_sample.generate_story(RL_MODEL, RL_TOK, instr, seed=7, max_new_tokens=64, temperature=0.8, schedule="linear")
+ok(rr["choices"][0]["message"]["content"] == ref["text"], "rl: API text equals ft_sample.generate_story for the same instruction and seed")
+st, ev, _ = stream({**body, "model": "rl", "diffusing": True})
+ok(st == 200 and ev[-1] == "[DONE]" and ev[-2]["model"] == "rl-test-v1", "rl: diffusing stream works and names its model")
+for alias in ("RL_model", "rl_model", "RL-MODEL", "rl-test-v1"):
+    st, _, r = chat({**body, "model": alias})
+    ok(st == 200 and r["dlm"]["model"] == "rl" and r["choices"][0]["message"]["content"] == rr["choices"][0]["message"]["content"], f"model name {alias!r} selects rl")
+# an extra model's release is not compared with the container's code revision; the base model's is
+try:
+    serve._load_one(tmp / "rl_model", "cpu", "fp32", "base")
+    ok(False, "base with a different code_ref must be refused")
+except ValueError as exc:
+    ok("code revision" in str(exc), "base: a release made for another code revision is refused")
+ok(serve._load_one(tmp / "rl_model", "cpu", "fp32", "rl")["release"]["code_ref"] == "other-commit", "rl: the code revision is not compared")
+# not loaded -> 422 that names the variable; the others keep answering
+saved_rl = serve.app.state.rl
+serve.app.state.rl = None
+for name in ("rl", "RL_model"):
+    st, _, r = chat({**body, "model": name})
+    ok(st == 422 and "DLM_RL_MODEL_DIR" in json.dumps(r), f"model {name!r} without an RL model: 422 names DLM_RL_MODEL_DIR")
+st, _, r = chat({**body, "model": "sft"})
+ok(st == 200 and r["dlm"]["model"] == "sft", "sft still answers without the RL model")
+ok([m["id"] for m in json.loads(get("/v1/models"))["data"]] == ["base", "sft"], "/v1/models lists base and sft only")
+serve.app.state.rl = saved_rl
+# the demo page offers all three in this order
+page = get("/demo").decode()
+ok('rl: "RL_model (RL fine-tuned)"' in page and 'const ORDER = ["base", "sft", "rl"]' in page and "for (const id of ORDER)" in page,
+   "demo drop-down is built from base, sft, rl")
+# one lock across all three: a running RL stream makes a request for another model wait (503)
+slow_rl = Slow(RL_MODEL, 0.05)
+serve.app.state.rl = {**saved_rl, "model": slow_rl}
+res7b = {}
+th7b = threading.Thread(target=lambda: res7b.update(r=stream({"model": "rl", "messages": user(""), "max_tokens": 48, "seed": 1})))
+th7b.start()
+time.sleep(0.5)
+st, h, _ = chat({"model": "sft", "messages": user(""), "max_tokens": 2})
+ok(st == 503 and h.get("retry-after") == "1", f"one generation at a time across all three models (got {st})")
+th7b.join()
+serve.app.state.rl = saved_rl
+ok(res7b["r"][0] == 200 and res7b["r"][1][-1] == "[DONE]", "the running rl stream finished")
 
 # ---------------------------------------------------------------- 6. healthz
 c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)

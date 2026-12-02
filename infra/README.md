@@ -99,25 +99,26 @@ the AMI, ECR login, image pull), the S3 download with the instance role, running
 | `GET /healthz` | readiness, model version, schedule, device |
 | `POST /generate` | the original blocking endpoint (unchanged; `gpu.sh smoke` uses it) |
 | `POST /v1/chat/completions` | OpenAI-compatible, modelled on Inception's Mercury API; blocking, streamed, or "diffusing" |
-| `GET /v1/models` | the loaded models: `base` (pre-trained) and, when configured, `sft` (instruction-tuned) |
-| `GET /demo` | browser page with a **Model drop-down** (base / SFT), the instruction fields and the denoising animation |
+| `GET /v1/models` | the loaded models: `base` (pre-trained) and, when configured, `sft` (instruction-tuned) and `rl` (the RL fine-tuned model) |
+| `GET /demo` | browser page with a **Model drop-down** (Base / SFT / **RL_model**), the instruction fields and the denoising animation |
 
-### Base and fine-tuned (SFT) model, locally
+### Base, fine-tuned (SFT) and RL model, locally
 
 ```bash
 cd DLM
-.venv/bin/python infra/run_local.py --base checkpoints/hub_linear_step21000 --sft <run>/final      # then open http://127.0.0.1:8000/demo
+.venv/bin/python infra/run_local.py --base checkpoints/hub_linear_step21000 --sft <run>/final --rl <rl run>/best      # then open http://127.0.0.1:8000/demo
 .venv/bin/python infra/run_local.py --base bitlabsdb/dlm-tinystories-36m --sft bitlabsdb/dlm-tinystories-36m-instruct   # Hub ids (HF_TOKEN for private repos)
 ```
 
-`--base` / `--sft` take a checkpoint folder or a Hub repo id; `--device cpu|mps|cuda` (default cpu), `--port` (8000). It binds to 127.0.0.1.
-Without `--sft` only the base model is served and the drop-down shows the SFT option as "not loaded". Environment variables (what
+`--base` / `--sft` / `--rl` take a checkpoint folder or a Hub repo id; `--device cpu|mps|cuda` (default cpu), `--port` (8000). It binds to 127.0.0.1.
+Without `--sft` / `--rl` those options show as "not loaded" in the drop-down. Environment variables (what
 `run_local.py` sets, and what the AWS container reads): `DLM_MODEL_DIR` (base, needs `deployment.json` unless `DLM_LOCAL=1`),
 `DLM_SFT_MODEL_DIR` (optional; `deployment.json` optional, the schedule then comes from the folder's `run_info.json`),
-`DLM_SFT_VERSION` (the SFT model's version string; default: the run folder's name).
+`DLM_SFT_VERSION` (the SFT model's version string; default: the run folder's name), and the same pair for the RL model:
+`DLM_RL_MODEL_DIR`, `DLM_RL_VERSION`.
 
-Choose the model with the request field `model`: `"base"` or `"sft"` (or a loaded model's version). Any other name (OpenAI clients always send one)
-means base; `"sft"` without an SFT model is a 422. The reply's `model` is the version of the model that answered and `dlm.model` is `base` or `sft`.
+Choose the model with the request field `model`: `"base"`, `"sft"` or `"rl"` (`"RL_model"` also works; or a loaded model's version). Any other name
+(OpenAI clients always send one) means base; `"sft"` / `"rl"` for a model that is not loaded is a 422 that names the variable to set. The reply's `model` is the version of the model that answered and `dlm.model` is `base`, `sft` or `rl`.
 Instruction fields (extensions, accepted by both models, but only the SFT model was trained to use them; the base model mostly ignores them):
 `words` (list), `features` (list of Dialogue, Twist, MoralValue, BadEnding, Foreshadowing, Conflict), `summary`, `sentence`. They build the
 prompt `Write a short story.` + `Words: ...` / `Features: ...` / `Summary: ...` / `Random sentence: ...`, exactly as `fine-tuning/ft_sample.py`
@@ -128,7 +129,8 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"sft","messages":[{"role":"user","content":""}],"words":["cat","ball"],"features":["Dialogue"],"seed":3}'
 ```
 
-Same seed and fields with `"model":"base"` is the comparison the control evaluation makes. One generation runs at a time across both models (a second request gets 503).
+Same seed and fields with `"model":"base"` is the comparison the control evaluation makes, and `"model":"rl"` adds the RL model to it. One generation
+runs at a time across all loaded models (a second request gets 503).
 
 `/v1/chat/completions` request fields: `messages` (the **last** one must be `user`; its text is the opening words of the Story, empty
 means a Story from scratch; earlier messages are ignored), `max_completion_tokens` or `max_tokens` (default 128, at most 480),
@@ -168,8 +170,19 @@ Tests (real uvicorn server in a thread, random-weight tiny model, scripted stub 
 Not tested: a real client library (the OpenAI SDK), a real GPU, the real checkpoint, or a proxy/ingress that buffers SSE.
 
 ## Known limits
-- **The SFT model is not wired into the AWS path yet.** The container's entrypoint downloads and verifies only the base release (`DLM_MODEL_URI`);
-  `DLM_SFT_MODEL_DIR` works when the folder exists in the container, but nothing uploads or verifies an SFT release in S3.
+- **Extra models on AWS (added 2026-12-02, deployed once, see `deployment_steps.md` step 7):** the base release is `MODEL_VERSION`; the SFT and RL
+  models are two more S3 releases, `SFT_MODEL_VERSION` and `RL_MODEL_VERSION` (same bucket and `models/tinystories/` prefix, so the instance
+  role needs no change). The entrypoint downloads each into its own folder (`/model-sft`, `/model-rl`), checks every SHA-256 and sets
+  `DLM_SFT_MODEL_DIR` / `DLM_RL_MODEL_DIR`. A release that is **not in S3 yet is skipped** with one log line (the server starts without it and the
+  drop-down shows it as "not loaded"); a half-uploaded or tampered release stops the container. Only the base release's code revision is compared
+  with the image; the extra releases carry the commit that was checked out when they were uploaded, for the record.
+  Adding the RL model to a running server (the container's environment already names the release, set at first boot):
+  ```bash
+  RL_MODEL_VERSION=rl-words-lr1e-5-v1 RL_LOCAL_MODEL_DIR=/path/to/rl/snapshot infra/gpu.sh model   # validate + upload the release
+  infra/gpu.sh restart                                                                              # container restart = download + verify + load
+  ```
+  `restart` uses SSM Run Command (`docker restart dlm-api`). Use the same `RL_MODEL_VERSION` that `up` was given; a different name needs a new instance.
+  `up` with `SFT_LOCAL_MODEL_DIR` / `RL_LOCAL_MODEL_DIR` uploads those releases first; with only a version name it just reserves the slot.
 
 
 - One generation at a time (a second concurrent request gets `503`); no HTTPS, no login (private, tunnel-only access).

@@ -11,9 +11,10 @@ Two endpoints:
                               denoising step (masked positions drawn as a block) for the client to overwrite.
   GET /demo                   a one-page browser demo of the diffusing stream (the text resolving out of mask blocks), with a
                               drop-down to choose the model.
-  GET /v1/models              the loaded models: "base" (pre-trained) and, when DLM_SFT_MODEL_DIR is set, "sft" (instruction-tuned).
-The request field `model` ("base" | "sft", or a loaded model's version) picks the model; anything else (OpenAI clients always send
-some name) means the base model. `words`, `features`, `summary`, `sentence` build the SFT instruction (see build_instruction).
+  GET /v1/models              the loaded models: "base" (pre-trained) and, when DLM_SFT_MODEL_DIR / DLM_RL_MODEL_DIR are set, "sft"
+                              (instruction-tuned) and "rl" (the SFT model fine-tuned further with RL, shown as RL_model in the demo).
+The request field `model` ("base" | "sft" | "rl" | "RL_model", or a loaded model's version) picks the model; anything else (OpenAI
+clients always send some name) means the base model. `words`, `features`, `summary`, `sentence` build the SFT instruction (see build_instruction).
 Everything for the streaming endpoint and the demo page lives in this file: the image build copies only serve.py and entrypoint.py from infra/.
 """
 import json
@@ -51,7 +52,10 @@ class GenerateRequest(BaseModel):
     seed: int = Field(default=0, ge=0, le=2**63 - 1)
 
 
-MODEL_LABELS = {"base": "Base (pre-trained)", "sft": "SFT (instruction-tuned)"}
+MODEL_LABELS = {"base": "Base (pre-trained)", "sft": "SFT (instruction-tuned)", "rl": "RL_model (RL fine-tuned)"}
+EXTRA_MODELS = ("sft", "rl")              # optional models, drop-down order after base: each loads from DLM_<ID>_MODEL_DIR when that is set
+INSTRUCTION_TRAINED = {"sft", "rl"}       # trained on the instruction fields (the RL model starts from the SFT model)
+MODEL_ALIASES = {"rl_model": "rl", "rl-model": "rl"}   # request names that mean an id (case-insensitive)
 SCHEDULES = {"linear", "cosine"}
 
 
@@ -73,19 +77,20 @@ def _schedule_of(directory: Path) -> str:
 
 def _load_one(directory: Path, device: str, dtype: str, kind: str):
     """Load a checkpoint folder and check it. Returns {"model", "tokenizer", "release"}.
-    base: deployment.json is required (the AWS release marker; schedule and code revision are checked) unless DLM_LOCAL=1.
-    sft : deployment.json is optional; without it the schedule comes from the folder (run_info.json) and the version from
-          DLM_SFT_VERSION or the folder name."""
+    base    : deployment.json is required (the AWS release marker; schedule and code revision are checked) unless DLM_LOCAL=1.
+    sft, rl : deployment.json is optional (when present its schedule is used; the code revision is NOT compared: it only says which
+              commit was checked out when the release was uploaded, and the entrypoint has already verified every file hash);
+              without it the schedule comes from the folder (run_info.json) and the version from DLM_<KIND>_VERSION or the folder name."""
     marker = directory / "deployment.json"
     if marker.is_file():
         release = json.loads(marker.read_text())
         if release["schedule"] not in SCHEDULES:
             raise ValueError("deployment.json must specify linear or cosine")
-        if release["code_ref"] != os.environ["DLM_CODE_REF"]:
+        if kind == "base" and release["code_ref"] != os.environ["DLM_CODE_REF"]:
             raise ValueError("Container code revision differs from the model release")
-    elif kind == "sft" or os.environ.get("DLM_LOCAL") == "1":
+    elif kind in EXTRA_MODELS or os.environ.get("DLM_LOCAL") == "1":
         name = directory.parent.name if directory.name in ("final", "best") else directory.name
-        version = os.environ.get("DLM_SFT_VERSION" if kind == "sft" else "DLM_BASE_VERSION") or name  # (DLM_BASE_VERSION: local runs only)
+        version = os.environ.get(f"DLM_{kind.upper()}_VERSION" if kind in EXTRA_MODELS else "DLM_BASE_VERSION") or name  # (DLM_BASE_VERSION: local runs only)
         release = {"model_version": version, "schedule": _schedule_of(directory), "code_ref": os.environ.get("DLM_CODE_REF", "local")}
     else:
         raise FileNotFoundError(f"{marker} does not exist (set DLM_LOCAL=1 to run a plain checkpoint folder locally)")
@@ -113,35 +118,38 @@ async def lifespan(app: FastAPI):
     if dtype == "fp16" and device != "cuda":
         raise ValueError("DLM_DTYPE=fp16 needs DLM_DEVICE=cuda")
     base = _load_one(directory, device, dtype, "base")
-    # app.state.model / tokenizer / release stay the BASE model (the single-model API and its tests use them); the SFT model,
-    # when configured, is app.state.sft = {"model", "tokenizer", "release"} (None otherwise)
+    # app.state.model / tokenizer / release stay the BASE model (the single-model API and its tests use them); the optional SFT and
+    # RL models, when configured, are app.state.sft / app.state.rl = {"model", "tokenizer", "release"} (None otherwise)
     app.state.model = base["model"]
     app.state.tokenizer = base["tokenizer"]
     app.state.release = base["release"]
-    sft_dir = os.environ.get("DLM_SFT_MODEL_DIR")
-    app.state.sft = _load_one(Path(sft_dir), device, dtype, "sft") if sft_dir else None
+    for kind in EXTRA_MODELS:
+        extra_dir = os.environ.get(f"DLM_{kind.upper()}_MODEL_DIR")
+        setattr(app.state, kind, _load_one(Path(extra_dir), device, dtype, kind) if extra_dir else None)
     app.state.device = device
     app.state.dtype = dtype
     app.state.gpu = torch.cuda.get_device_name(0) if device == "cuda" else None
-    app.state.generation_lock = threading.Lock()  # one generation at a time across BOTH models
+    app.state.generation_lock = threading.Lock()  # one generation at a time across ALL loaded models
     yield
 
 
 def loaded_models(state) -> dict:
-    """{"base": {...}, "sft": {...}} of what is loaded (model, tokenizer, release)."""
+    """{"base": {...}, "sft": {...}, "rl": {...}} of what is loaded (model, tokenizer, release), in drop-down order."""
     out = {"base": {"model": state.model, "tokenizer": state.tokenizer, "release": state.release}}
-    if getattr(state, "sft", None) is not None:
-        out["sft"] = state.sft
+    for kind in EXTRA_MODELS:
+        if getattr(state, kind, None) is not None:
+            out[kind] = getattr(state, kind)
     return out
 
 
 def pick_model(state, name: str | None) -> tuple[str, dict]:
-    """The `model` request field -> (id, loaded model). "base" / "sft" or a loaded model's version select it; anything else
-    (OpenAI clients send arbitrary names) means the base model. Asking for "sft" when it is not loaded is an error."""
+    """The `model` request field -> (id, loaded model). "base" / "sft" / "rl" (or "RL_model") or a loaded model's version select it;
+    anything else (OpenAI clients send arbitrary names) means the base model. Asking for "sft" or "rl" when it is not loaded is an error."""
     models = loaded_models(state)
     key = (name or "").strip()
-    if key == "sft" and "sft" not in models:
-        raise ValueError("model 'sft' is not loaded on this server (start it with DLM_SFT_MODEL_DIR=<fine-tuned final/ folder>)")
+    key = MODEL_ALIASES.get(key.lower(), key)
+    if key in EXTRA_MODELS and key not in models:
+        raise ValueError(f"model '{key}' is not loaded on this server (start it with DLM_{key.upper()}_MODEL_DIR=<that model's folder>)")
     if key in models:
         return key, models[key]
     for mid, m in models.items():
@@ -165,7 +173,7 @@ def health(request: Request):
 
 def model_card(mid: str, m: dict) -> dict:
     return {"id": mid, "label": MODEL_LABELS[mid], "version": m["release"]["model_version"], "schedule": m["release"]["schedule"],
-            "instruction_tuned": mid == "sft", "parameters": m["model"].num_parameters() if hasattr(m["model"], "num_parameters") else None}
+            "instruction_tuned": mid in INSTRUCTION_TRAINED, "parameters": m["model"].num_parameters() if hasattr(m["model"], "num_parameters") else None}
 
 
 @app.get("/v1/models")
@@ -248,7 +256,7 @@ class ChatRequest(BaseModel):
     """OpenAI chat-completions body. Unknown fields (top_p, stop, user, stream_options, ...) are ignored, as most gateways
     send them; `n` above 1 is refused. Fields after `diffusing` are extensions of this server."""
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
-    model: str | None = None  # "base" | "sft" (or a loaded model's version) picks the model; any other name means base (see pick_model)
+    model: str | None = None  # "base" | "sft" | "rl" | "RL_model" (or a loaded model's version) picks the model; any other name means base (see pick_model)
     messages: list[ChatMessage] = Field(min_length=1, max_length=MAX_MESSAGES)
     max_tokens: int | None = Field(default=None, ge=1, le=480)
     max_completion_tokens: int | None = Field(default=None, ge=1, le=480)  # wins over max_tokens (Mercury's name)
@@ -660,7 +668,13 @@ footer{margin-top:18px;color:var(--muted);font-size:.8rem}
 "use strict";
 const $ = (id) => document.getElementById(id);
 const MASK = "█";
-const MODELS = { base: "Base (pre-trained)", sft: "SFT (instruction-tuned)" };
+const MODELS = { base: "Base (pre-trained)", sft: "SFT (instruction-tuned)", rl: "RL_model (RL fine-tuned)" };
+const ORDER = ["base", "sft", "rl"];
+const NOTE = {
+  base: "Pre-trained only: it writes a story, and it was never trained to use the instruction fields below.",
+  sft: "Fine-tuned to follow the instruction fields below (controllable story generation).",
+  rl: "The SFT model fine-tuned further with reinforcement learning (diffu-GRPO) to include the requested words. Same fields, seed and length as the other models, so you can compare the three.",
+};
 let runId = 0, ctl = null, finalText = "";
 
 function diffRange(a, b) {                       // the characters of b that differ from a (common prefix/suffix trimmed)
@@ -793,12 +807,11 @@ $("prompt").addEventListener("keydown", (e) => { if ((e.metaKey || e.ctrlKey) &&
 let HEALTH = null;
 function modelChanged() {                          // note under the drop-down, the instruction hint and the footer follow the choice
   const id = $("model").value, m = ((HEALTH && HEALTH.models) || []).find((x) => x.id === id);
-  $("modelnote").textContent = id === "sft" ? "Fine-tuned to follow the instruction fields below (controllable story generation)."
-    : "Pre-trained only: it writes a story, and it was never trained to use the instruction fields below.";
-  if (HEALTH && !(HEALTH.models || []).some((x) => x.id === "sft"))
-    $("modelnote").textContent += " The SFT model is not loaded: start the server with --sft <fine-tuned folder> (run_local.py) or DLM_SFT_MODEL_DIR.";
-  $("instrnote").textContent = id === "sft" ? "The model was trained on these four kinds of instruction."
-    : "The base model mostly ignores these fields. Keep the same fields and seed and switch the model to compare.";
+  $("modelnote").textContent = NOTE[id] || "";
+  const missing = HEALTH ? ORDER.filter((k) => !(HEALTH.models || []).some((x) => x.id === k)) : [];
+  if (missing.length) $("modelnote").textContent += ` Not loaded on this server: ${missing.map((k) => MODELS[k]).join(", ")}.`;
+  $("instrnote").textContent = id === "base" ? "The base model mostly ignores these fields. Keep the same fields and seed and switch the model to compare."
+    : "This model was trained on these four kinds of instruction. Keep the same fields and seed and switch the model to compare.";
   if (HEALTH) $("foot").textContent = `${MODELS[id] || id}${m ? " · " + m.version + " · " + m.schedule + " schedule" : ""} · ${HEALTH.device}` +
     `${HEALTH.gpu ? " (" + HEALTH.gpu + ")" : ""} · context ${HEALTH.context_length} tokens`;
 }
@@ -806,7 +819,7 @@ function setModels(h) {
   HEALTH = h;
   const have = new Set((h.models || []).map((m) => m.id)), sel = $("model");
   sel.replaceChildren();
-  for (const id of ["base", "sft"]) {
+  for (const id of ORDER) {
     const o = document.createElement("option");
     o.value = id; o.textContent = MODELS[id] + (have.has(id) ? "" : " (not loaded)"); o.disabled = !have.has(id);
     sel.appendChild(o);

@@ -7,7 +7,7 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 PIP_BREAK_SY
 RUN python -m pip install \
     "fastapi>=0.115,<1" "uvicorn>=0.30,<1" "tokenizers==0.23.3" \
     "safetensors>=0.5,<1" "numpy>=1.26,<3" "boto3>=1.34,<2"
-RUN useradd --create-home app && mkdir /model && chown app /model
+RUN useradd --create-home app && mkdir /model /model-sft /model-rl && chown app /model /model-sft /model-rl
 WORKDIR /app
 ARG CODE_REF
 ENV DLM_CODE_REF=${CODE_REF}

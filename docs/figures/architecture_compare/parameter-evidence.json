@@ -1,0 +1,84 @@
+{
+  "method": "meta-device model instantiation; tensor shapes and unique parameter counts only",
+  "checkpoint_loaded": false,
+  "forward_or_training_run": false,
+  "config": {
+    "vocab_size": 8192,
+    "seq_len": 512,
+    "d_model": 512,
+    "n_layers": 10,
+    "n_heads": 8,
+    "d_ff": 1376,
+    "rope_theta": 10000.0,
+    "norm_eps": 1e-06,
+    "init_std": 0.02,
+    "pad_id": 0,
+    "mask_id": 4
+  },
+  "total_unique": 35826176,
+  "embedding": 4194304,
+  "block_0": {
+    "norm1.weight": {
+      "shape": [
+        512
+      ],
+      "parameters": 512
+    },
+    "norm2.weight": {
+      "shape": [
+        512
+      ],
+      "parameters": 512
+    },
+    "attn.qkv.weight": {
+      "shape": [
+        1536,
+        512
+      ],
+      "parameters": 786432
+    },
+    "attn.out.weight": {
+      "shape": [
+        512,
+        512
+      ],
+      "parameters": 262144
+    },
+    "mlp.w1.weight": {
+      "shape": [
+        1376,
+        512
+      ],
+      "parameters": 704512
+    },
+    "mlp.w3.weight": {
+      "shape": [
+        1376,
+        512
+      ],
+      "parameters": 704512
+    },
+    "mlp.w2.weight": {
+      "shape": [
+        512,
+        1376
+      ],
+      "parameters": 704512
+    }
+  },
+  "per_block": [
+    3163136,
+    3163136,
+    3163136,
+    3163136,
+    3163136,
+    3163136,
+    3163136,
+    3163136,
+    3163136,
+    3163136
+  ],
+  "final_norm": 512,
+  "tied_head": true,
+  "source_sha256": "accd0ea00df35814bfc662e69c22f06d3236d252d3e96964edb1624f1b95ed8d"
+}

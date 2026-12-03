@@ -1,0 +1,171 @@
+{
+  "pages": 4,
+  "armBlocks": [
+    [
+      1,
+      3163136
+    ],
+    [
+      2,
+      3163136
+    ],
+    [
+      3,
+      3163136
+    ],
+    [
+      4,
+      3163136
+    ],
+    [
+      5,
+      3163136
+    ],
+    [
+      6,
+      3163136
+    ],
+    [
+      7,
+      3163136
+    ],
+    [
+      8,
+      3163136
+    ],
+    [
+      9,
+      3163136
+    ],
+    [
+      10,
+      3163136
+    ]
+  ],
+  "dlmBlocks": [
+    [
+      1,
+      3163136
+    ],
+    [
+      2,
+      3163136
+    ],
+    [
+      3,
+      3163136
+    ],
+    [
+      4,
+      3163136
+    ],
+    [
+      5,
+      3163136
+    ],
+    [
+      6,
+      3163136
+    ],
+    [
+      7,
+      3163136
+    ],
+    [
+      8,
+      3163136
+    ],
+    [
+      9,
+      3163136
+    ],
+    [
+      10,
+      3163136
+    ]
+  ],
+  "repeatStacks": [
+    {
+      "model": "arm",
+      "count": 10,
+      "parameters": 3163136
+    },
+    {
+      "model": "dlm",
+      "count": 10,
+      "parameters": 3163136
+    }
+  ],
+  "upwardStages": [
+    {
+      "model": "arm",
+      "positions": [
+        {
+          "stage": "embedding",
+          "y": 895,
+          "color": "rgb(247, 221, 221)"
+        },
+        {
+          "stage": "attention",
+          "y": 703.5,
+          "color": "rgb(253, 231, 196)"
+        },
+        {
+          "stage": "final-norm",
+          "y": 359,
+          "color": "rgb(240, 240, 207)"
+        },
+        {
+          "stage": "linear",
+          "y": 299,
+          "color": "rgb(217, 219, 227)"
+        },
+        {
+          "stage": "softmax",
+          "y": 242,
+          "color": "rgb(217, 236, 214)"
+        }
+      ]
+    },
+    {
+      "model": "dlm",
+      "positions": [
+        {
+          "stage": "embedding",
+          "y": 895,
+          "color": "rgb(247, 221, 221)"
+        },
+        {
+          "stage": "attention",
+          "y": 703.5,
+          "color": "rgb(253, 231, 196)"
+        },
+        {
+          "stage": "final-norm",
+          "y": 359,
+          "color": "rgb(240, 240, 207)"
+        },
+        {
+          "stage": "linear",
+          "y": 299,
+          "color": "rgb(217, 219, 227)"
+        },
+        {
+          "stage": "softmax",
+          "y": 242,
+          "color": "rgb(217, 236, 214)"
+        }
+      ]
+    }
+  ],
+  "upwardExpandedBlocks": 2,
+  "attentionCells": 72,
+  "allowedARM": 21,
+  "allowedDLM": 36,
+  "textOverflow": [],
+  "nodeOverflow": [],
+  "status": "passed",
+  "pdf": "/Users/davidbong/Documents/DiffusionLanguageModel/DLM/architecuture_compare.pdf",
+  "revision": 3,
+  "description": "Classic bottom-to-top Transformer pattern; pastel blocks, 10x repetition, residual loops and exact parameter ledger."
+}

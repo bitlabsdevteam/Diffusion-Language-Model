@@ -1,0 +1,39 @@
+{
+  "revision": 3,
+  "page_count": 4,
+  "pdf_bytes": 566986,
+  "pdf_sha256": "c5bbc0791f1a72af8e67ce6137aa880813097a6cf9c6ab2a95f00caacacefd35",
+  "pages": [
+    {
+      "page": 1,
+      "vector_operations": 93,
+      "images": 0
+    },
+    {
+      "page": 2,
+      "vector_operations": 135,
+      "images": 0
+    },
+    {
+      "page": 3,
+      "vector_operations": 32,
+      "images": 0
+    },
+    {
+      "page": 4,
+      "vector_operations": 121,
+      "images": 0
+    }
+  ],
+  "parameter_probe": "actual base model instantiated on meta device; no checkpoint loaded",
+  "all_tensor_shapes_and_counts_match": true,
+  "tied_embedding_counted_once": true,
+  "pattern": "classic Transformer; bottom-to-top; pastel functional blocks",
+  "softmax_scope": "parameter-free sampling step; model.forward returns logits",
+  "text_bounds": "passed",
+  "fonts_embedded": true,
+  "embedded_font_count": 27,
+  "companion_links": "passed",
+  "issues": [],
+  "visual_review": "Inspect every preview and both expanded-block crops."
+}

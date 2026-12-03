@@ -1,0 +1,150 @@
+{
+  "revision": 4,
+  "pages": 5,
+  "titles": [
+    "ARM vs our DLM: the classic Transformer pattern",
+    "One repeated block, opened from bottom to top",
+    "Where the 35,826,176 parameters live",
+    "The differences: visibility, targets and generation",
+    "Beyond the attention mask: what else differs"
+  ],
+  "cfg": {
+    "blocks": 10,
+    "hidden": 512,
+    "heads": 8,
+    "headDim": 64,
+    "intermediate": 1376,
+    "vocabulary": 8192,
+    "context": 512,
+    "ropeTheta": 10000,
+    "normEps": 0.000001
+  },
+  "parameters": {
+    "embedding": 4194304,
+    "norm": 512,
+    "qkv": 786432,
+    "attentionOutput": 262144,
+    "gate": 704512,
+    "value": 704512,
+    "down": 704512,
+    "attentionProjections": 1048576,
+    "feedForward": 2113536,
+    "perBlock": 3163136,
+    "blocks": 31631360,
+    "finalNorm": 512,
+    "additionalHead": 0,
+    "total": 35826176
+  },
+  "modelSourceSha256": "accd0ea00df35814bfc662e69c22f06d3236d252d3e96964edb1624f1b95ed8d",
+  "numberedBlocksPerArchitecture": 10,
+  "attention": {
+    "arm": [
+      [
+        true,
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      [
+        true,
+        true,
+        false,
+        false,
+        false,
+        false
+      ],
+      [
+        true,
+        true,
+        true,
+        false,
+        false,
+        false
+      ],
+      [
+        true,
+        true,
+        true,
+        true,
+        false,
+        false
+      ],
+      [
+        true,
+        true,
+        true,
+        true,
+        true,
+        false
+      ],
+      [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    ],
+    "dlm": [
+      [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    ]
+  },
+  "armStatus": "illustrative size-matched counterpart; not a trained benchmark",
+  "revisedFrom": "architecuture_compare.pdf (revision 3)",
+  "flowDirection": "bottom-to-top",
+  "repetition": 10,
+  "armEmbeddingCaveat": "a real ARM could drop the [MASK] row: 512 fewer weights",
+  "normalization": "pre-RMSNorm; residual Add is separate",
+  "modelForwardReturns": "logits",
+  "outputSoftmax": "parameter-free sampling/interpretation step, outside model.forward"
+}

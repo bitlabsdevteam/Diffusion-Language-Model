@@ -63,6 +63,12 @@ with tempfile.TemporaryDirectory() as tmp:
     check("has not been done" not in card and "trained from scratch on the" not in card.split("## Intended")[0].split("pre-trained")[0], "card does not claim 'no fine-tuning'")
     check("words: SFT 0.9 vs base 0.3" in card, "card embeds the control report")
     check("3000" in card and "3e-05" in card, "card shows the real recipe")
+    check("Known flaw (packed SFT layout)" in card and "whole examples packed" in card,
+          "a recipe without a layout (made before --layout) is a packed run: the card states the known flaw")
+    import ft_publish as FP
+    row_card = FP.render_sft_card(REPO, "apache-2.0", "bitlabsdb/dlm-tinystories-36m",
+                                  {"recipe": {"layout": "row", "eos_tail_weight": 0.1}}, 1_000_000, None)
+    check("one example per row" in row_card and "Known flaw" not in row_card, "a row-layout run's card describes the row layout, no flaw")
     check("run_ft.py generate --ckpt" in card and "--hf" not in card, "usage points at run_ft.py generate, not run.py --hf")
     # the folder is loadable by the SFT generate path's loader
     import ft_sample  # noqa: F401

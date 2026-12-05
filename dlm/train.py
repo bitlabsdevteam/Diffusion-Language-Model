@@ -27,7 +27,16 @@ every --eval-every; <out>/training_curves.png (loss, learning rate, epoch, grad 
 refreshed at every evaluation; TensorBoard scalars go to <out>/tb (tensorboard --logdir <out>/tb); redraw anytime with
 `python run.py plot --out <out> [--watch 60]`.
 
-CLI: python run.py pretrain [--size base|tiny --steps N --out DIR --resume ...]
+Block layout (--packing, recorded in the recipe): "stream" (default since 2026-12-05) = LLaDA's layout, one shuffled
+stream of Stories cut every seq_len tokens, nothing protected, --crop-prob (1%) of training blocks cut to a random length;
+"story" = the original whole-Stories-plus-[PAD] layout (dlm.data.StoryBlocks), kept only to reproduce the published
+model, whose length followed the generation window because the layout revealed every Story end (see dlm/data.py).
+Validation and train-eval use the same layout as training (never cropped). A run that has no `packing` in its recipe
+(made before the option existed) is a "story" run: resume it with --packing story.
+--init-from <checkpoint folder> starts pre-training from existing weights (fresh optimizer, step 0): used to test the
+stream layout cheaply by continuing the published base model before a full run from scratch.
+
+CLI: python run.py pretrain [--size base|tiny --steps N --out DIR --resume --packing stream|story --init-from DIR ...]
 """
 from __future__ import annotations
 
@@ -50,11 +59,13 @@ import torch
 from dlm import diffusion as df
 from dlm import not_built
 from dlm.download import COLAB_DRIVE, ROOT, default_out_dir
-from dlm.model import DLMConfig, DiffusionTransformerLM, describe
+from dlm.model import DLMConfig, DiffusionTransformerLM, describe, load_model
 
 PHASE = "Phase 5 (pre-training) / Phase 8 (fine-tuning)"
 RECIPE_KEYS = ("size", "steps", "batch_size", "lr", "warmup", "min_lr_ratio", "weight_decay", "beta1", "beta2",
-               "clip", "seq_len", "seed", "schedule")
+               "clip", "seq_len", "seed", "schedule", "packing", "crop_prob", "init_from")
+# what a recipe saved before a key existed meant (old runs used whole-Story blocks and started from scratch)
+RECIPE_DEFAULTS = {"packing": "story", "crop_prob": 0.0, "init_from": None}
 EVAL_BLOCKS = 256
 
 
@@ -162,7 +173,25 @@ def set_rng_state(s: dict, gen: torch.Generator) -> None:
 
 
 def recipe_of(a, cfg: DLMConfig) -> dict:
-    return {**{k: getattr(a, k) for k in RECIPE_KEYS}, "model": cfg.to_dict()}
+    return {**{k: getattr(a, k, RECIPE_DEFAULTS.get(k)) for k in RECIPE_KEYS}, "model": cfg.to_dict()}
+
+
+def recipe_diff(saved: dict, recipe: dict) -> set:
+    """Keys whose values differ; a key missing from an older saved recipe takes its RECIPE_DEFAULTS meaning."""
+    saved = {**RECIPE_DEFAULTS, **saved}
+    return {k for k in recipe if saved.get(k) != recipe[k]}
+
+
+def init_weights(model, init_from) -> dict:
+    """Copy weights from a checkpoint folder (final/, best/, export, Hub snapshot) into `model`; the architecture must
+    match exactly. Returns the source's run_info recipe (or {})."""
+    src = load_model(Path(init_from).expanduser(), "cpu")
+    if src.config.to_dict() != model.config.to_dict():
+        a, b = src.config.to_dict(), model.config.to_dict()
+        raise SystemExit(f"--init-from: model config differs in {sorted(k for k in b if a.get(k) != b.get(k))}")
+    model.load_state_dict(src.state_dict())
+    info = Path(init_from).expanduser() / "run_info.json"
+    return json.loads(info.read_text()).get("recipe", {}) if info.is_file() else {}
 
 
 def atomic_save(obj, path: Path) -> None:
@@ -386,9 +415,11 @@ def run_training(a, cfg: DLMConfig, train_blocks, val_blocks, traineval_blocks, 
     resume_path = out / "resume.pt"
     if a.resume and resume_path.exists():
         ck = torch.load(resume_path, map_location="cpu", weights_only=False)
-        diff = {k for k in recipe if ck["recipe"].get(k) != recipe[k]}
+        diff = recipe_diff(ck["recipe"], recipe)
         if diff:
-            raise SystemExit(f"Refusing to resume: recipe differs from the checkpoint in {sorted(diff)}")
+            hint = (" (a run made before --packing existed is a 'story' run: add --packing story --crop-prob 0)"
+                    if "packing" in diff and "packing" not in ck["recipe"] else "")
+            raise SystemExit(f"Refusing to resume: recipe differs from the checkpoint in {sorted(diff)}{hint}")
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["optimizer"])
         history, start = ck["history"], ck["step"]
@@ -397,6 +428,10 @@ def run_training(a, cfg: DLMConfig, train_blocks, val_blocks, traineval_blocks, 
         print(f"resumed from step {start}", flush=True)
     elif a.resume:
         print("no resume.pt found: starting from scratch", flush=True)
+    if start == 0 and getattr(a, "init_from", None):
+        src = init_weights(model, a.init_from)
+        print(f"initialized from {a.init_from} (its packing: {src.get('packing', 'story' if src else 'unknown')}, "
+              f"schedule: {src.get('schedule', 'unknown')})", flush=True)
 
     end = min(a.steps, a.stop_at) if a.stop_at else a.steps
     model.train()
@@ -498,7 +533,10 @@ def run_training(a, cfg: DLMConfig, train_blocks, val_blocks, traineval_blocks, 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Pre-train the DLM (python run.py pretrain ...).")
     p.add_argument("--task", choices=("pretrain", "sft"), default="pretrain")
-    p.add_argument("--init-from", default=None, help="checkpoint folder to start from (required for sft)")
+    p.add_argument("--init-from", default=None, help="checkpoint folder to start from (weights only, fresh optimizer; required for sft)")
+    p.add_argument("--packing", choices=("stream", "story"), default="stream",
+                   help="block layout: stream (LLaDA, default) or story (old whole-Stories + [PAD] layout)")
+    p.add_argument("--crop-prob", type=float, default=0.01, help="stream only: share of training blocks cut to a random length")
     p.add_argument("--out", type=Path, default=None, help="output folder (default: DLM/checkpoints/pretrain_<size>, Drive on Colab)")
     p.add_argument("--cache", type=Path, default=None, help="Phase 2 token cache (default: <data dir>/tokens)")
     p.add_argument("--tokenizer-dir", type=Path, default=ROOT / "tokenizer")
@@ -534,7 +572,7 @@ def main(argv: list[str] | None = None) -> int:
         if not a.init_from:
             parser.error("--task sft needs --init-from <pre-trained checkpoint>")
         not_built("Phase 8 (fine-tuning)", "which instruction dataset to use")
-    from dlm.data import CACHE_MANIFEST, TRAIN_EVAL_STORIES, StoryBlocks
+    from dlm.data import CACHE_MANIFEST, TRAIN_EVAL_STORIES, make_blocks
 
     cache = (a.cache or default_out_dir() / "tokens").expanduser().resolve()
     if not (cache / CACHE_MANIFEST).is_file():
@@ -542,11 +580,17 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     m = json.loads((cache / CACHE_MANIFEST).read_text())
     print("building blocks ...", flush=True)
-    train = StoryBlocks(cache, "train", a.seq_len)
-    val = StoryBlocks(cache, "validation", a.seq_len)
-    trev = StoryBlocks(cache, "train", a.seq_len, sample_stories=TRAIN_EVAL_STORIES, seed=0)
-    print(f"blocks: train {len(train):,} | validation {len(val):,} | train-eval {len(trev):,} "
-          f"(seq_len {a.seq_len})", flush=True)
+    if a.packing == "story":
+        a.crop_prob = 0.0  # crops exist only in the stream layout
+    if not 0.0 <= a.crop_prob <= 1.0:
+        parser.error("--crop-prob must be between 0 and 1")
+    if a.init_from:
+        a.init_from = str(Path(a.init_from).expanduser().resolve())
+    train = make_blocks(a.packing, cache, "train", a.seq_len, seed=a.seed, crop_prob=a.crop_prob)
+    val = make_blocks(a.packing, cache, "validation", a.seq_len, seed=0)
+    trev = make_blocks(a.packing, cache, "train", a.seq_len, sample_stories=TRAIN_EVAL_STORIES, seed=0)
+    print(f"blocks ({a.packing}): train {len(train):,} | validation {len(val):,} | train-eval {len(trev):,} "
+          f"(seq_len {a.seq_len}, crop {a.crop_prob:.0%})", flush=True)
     base = DLMConfig.from_preset(a.size)
     cfg = DLMConfig.from_dict({**base.to_dict(), "vocab_size": m["vocab_size"], "seq_len": a.seq_len,
                                "pad_id": m["special_ids"]["[PAD]"], "mask_id": m["special_ids"]["[MASK]"]})

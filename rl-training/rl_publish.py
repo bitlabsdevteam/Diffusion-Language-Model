@@ -142,6 +142,11 @@ def render_rl_card(repo_id: str, license: str, base_model: str | None, run_info:
     length_line = (f"- In the matched evaluation the median story was {med} tokens at a {r.get('capacity', 'unknown')}-slot capacity; this RL run does not control story length or termination, "
                    "so check that before reading anything into length or finished rate.\n" if med is not None else
                    "- This RL run does not control story length or termination (the sampler fills a fixed response window).\n")
+    if (run_info or {}).get("sft_layout") == "row" and (run_info or {}).get("base_packing") == "stream":
+        length_line += "- Base pre-trained on stream blocks and SFT on the row layout (the length-leak fix of 2026-12-05).\n"
+    else:
+        length_line += ("- **Known flaw:** the SFT model (or its base) was trained on a layout where every story ended at the edge of the visible "
+                        "data, so stories tend to end at the edge of the response window rather than where the story would end.\n")
     caveat = ("\nIf the paired interval in the table includes zero, the improvement is **not established**; do not read the mean difference as a result.\n"
               if eval_md else "")
     recipe = ("| | |\n|---|---|\n"

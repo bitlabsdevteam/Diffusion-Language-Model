@@ -60,12 +60,22 @@ real prompts (mean 37 tokens) drop 0.8% more (about 3.1% in total, versus 3.4% i
    every epoch; 15% of examples keep the plain prompt so unconditional generation does not drift.
 3. **Prompt never masked, loss on the response only**: the prompt (and `[BOS]`) goes in `protect`, which
    `dlm.diffusion.corrupt` never masks. `tests/test_ft_data.py` proves it under both noise schedules at t=1.
-4. **Padding: packed blocks, NOT `[EOS]` padding.** `PRD.md` and the `build_sft_example` stub say "pad with `[EOS]`" (LLaDA's
-   SFT recipe). Here whole examples are packed into 512-token blocks like pre-training, `[PAD]` stays out of the loss and
-   out of attention keys, and each example ends with `<|end|>`. Reason: using `[EOS]` as both stop token and padding makes
-   `[EOS]` the dominant target and causes early termination ("EOS overflow": Rainbow Padding, BackPlay, LLaDA-MoE). The PRD
-   is left untouched; this paragraph is the record. Fallback if length control is poor: one example per block with at
-   most about 16 maskable trailing `[EOS]`.
+4. **Padding: the row layout (default since 2026-12-05), NOT plain `[EOS]` padding.** `PRD.md` and the `build_sft_example`
+   stub say "pad with `[EOS]`" (LLaDA's SFT recipe). Using `[EOS]` as both stop token and padding at full weight makes
+   `[EOS]` the dominant target and causes early termination ("EOS overflow": Rainbow Padding, BackPlay, LLaDA-MoE).
+   The first version packed whole examples into 512-token blocks with `[PAD]` after the last one (`--layout packed`).
+   That has a **length leak**: the end of every story is the end of the visible data (`[PAD]` is not an attention key),
+   so the model learns "the story ends where the visible window ends", and at inference, where the window is all
+   `[MASK]`, it ends at the window edge (the published `-instruct` model does). **Row layout:** one example per row,
+   `[BOS] prompt response <|end|>\n [EOS]`, then extra `[EOS]` up to a visible length v, then `[PAD]`. v is drawn
+   from a fixed proposal q (half the mass at 512, the rest uniform) truncated to [n, 512], and the row's loss is
+   weighted by Q(n) = q(v >= n) (between 0.5 and 1). That makes p(story length | visible length V) exactly the real
+   length distribution cut at V. A plain uniform draw on [n, 512] would not: it favours stories that end near a large
+   window (simulated on the real validation lengths, p90 428 instead of 280 tokens at a 480-slot window). The extra `[EOS]` are maskable targets at loss weight `--eos-tail-weight` (0.1), so the model learns that
+   a story can be followed by more window without `[EOS]` dominating the loss. The reported validation bound gives them
+   weight 0, so it compares with the packed layout. `ft_eval` checks story length against the window (128/256/480).
+   The forgetting guard uses the base model's own pre-training layout (`story` or `stream`, from its `run_info.json`).
+   The PRD is left untouched; this paragraph is the record.
 5. **Recipe** (starting points): LR 3e-5 (sweep 2e-5 / 5e-5), 200 warmup steps, cosine to 10%, weight decay 0.1, clip 1.0,
    batch 32 blocks, 3,000 steps, bf16 on CUDA, noise schedule = the base model's (read from its `run_info.json`).
 6. **Forgetting guard:** every evaluation also reports the plain-prompt pre-training validation bound; a step-0 evaluation of

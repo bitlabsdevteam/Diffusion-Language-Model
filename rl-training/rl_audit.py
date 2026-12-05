@@ -23,7 +23,7 @@ import rl_data as RD
 from dlm.train import pick_device
 from rl_objective import group_advantages
 from rl_rewards import RewardConfig
-from rl_rollout import GenConfig, generate_group, rollout_seed
+from rl_rollout import DEFAULT_CAPACITY, GenConfig, generate_group, rollout_seed, steps_for
 
 
 def audit(model, tok, prompts, group_size: int, gen: GenConfig, reward_cfg: RewardConfig, seed: int, log=print) -> dict:
@@ -60,8 +60,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--split", choices=RD.SPLITS, default="rl_train")
     p.add_argument("--prompts", type=int, default=8)
     p.add_argument("--group-size", type=int, default=4)
-    p.add_argument("--capacity", type=int, default=256)
-    p.add_argument("--steps", type=int, default=64)
+    p.add_argument("--capacity", type=int, default=DEFAULT_CAPACITY)
+    p.add_argument("--steps", type=int, default=0, help="total denoising steps per rollout, spread over decoding blocks (0 = 8 per decoding block: 112 at 448 slots)")
     p.add_argument("--block-length", type=int, default=32)
     p.add_argument("--temperature", type=float, default=0.8)
     p.add_argument("--schedule", choices=("auto", "linear", "cosine"), default="auto")
@@ -79,7 +79,7 @@ def main(argv=None) -> int:
         device = pick_device(a.device)
         model, tok, ident = C.load_policy(a.ckpt, device, a.tokenizer_dir)
         schedule = ident["schedule"] if a.schedule == "auto" else a.schedule
-        gen = GenConfig(a.capacity, a.steps, a.block_length, a.temperature, schedule)
+        gen = GenConfig(a.capacity, a.steps or steps_for(a.capacity, a.block_length), a.block_length, a.temperature, schedule)
         prompts = RD.batch_prompts(RD.load_prompts(a.data, a.split), a.seed, 0, a.prompts)
         print(f"{ident['parameters'] / 1e6:.2f}M params | device {device} | schedule {schedule} | weights {ident['weights_sha256'][:12]}", flush=True)
         res = audit(model, tok, prompts, a.group_size, gen, RewardConfig(), a.seed, log=lambda m: print(m, flush=True))

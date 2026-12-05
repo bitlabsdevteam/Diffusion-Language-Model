@@ -52,3 +52,46 @@ def infer_schedule(ckpt_dir) -> str:
             if sch in ("linear", "cosine"):
                 return sch
     return "linear"
+
+
+def _run_info(ckpt) -> dict | None:
+    for name in ("run_info.json", "../run_info.json"):
+        f = Path(ckpt).expanduser() / name
+        if f.is_file():
+            try:
+                return json.loads(f.read_text())
+            except ValueError:
+                continue
+    return None
+
+
+def base_packing(init_from, _depth: int = 0) -> str:
+    """The PRE-TRAINING block layout ("story" or "stream") behind a checkpoint: a base run's recipe.packing; for an SFT or RL
+    run its recorded "base_packing", else the layout of the checkpoint it started from (init_from, followed a few levels).
+    "story" for checkpoints made before the option existed (they were all story-block runs)."""
+    info = _run_info(init_from)
+    if not info:
+        return "story"
+    if info.get("base_packing") in ("story", "stream"):
+        return info["base_packing"]
+    packing = (info.get("recipe") or {}).get("packing")
+    if packing in ("story", "stream"):
+        return packing
+    parent = info.get("init_from")
+    if parent and _depth < 4 and Path(parent).expanduser().resolve() != Path(init_from).expanduser().resolve() \
+            and Path(parent).expanduser().exists():
+        return base_packing(parent, _depth + 1)
+    return "story"
+
+
+def sft_layout(ckpt) -> str | None:
+    """The SFT data layout behind a checkpoint ("row" or "packed"): an SFT run's recipe.layout ("packed" when the recipe
+    predates the option), an RL run's recorded "sft_layout"; None when unknown (no run_info, or not a fine-tuned model)."""
+    info = _run_info(ckpt)
+    if not info:
+        return None
+    if info.get("sft_layout") in ("row", "packed"):
+        return info["sft_layout"]
+    if info.get("task") == "sft":
+        return (info.get("recipe") or {}).get("layout", "packed")
+    return None

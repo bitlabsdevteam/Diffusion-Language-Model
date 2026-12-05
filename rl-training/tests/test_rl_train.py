@@ -109,6 +109,11 @@ with tempfile.TemporaryDirectory() as d:
     check(ri["recipe"]["reduction"] == "global_token_mean" and ri["recipe"]["scoring"] == "fully_masked_canvas_same_position", "scoring convention and reduction are recorded")
     check(len(ri["recipe"]["init_sha"]) == 64 and ri["recipe"]["init_sha"] == ri["recipe"]["reference_sha"], "SFT weight hash recorded; reference = SFT")
     check(not (out / "_tokenizer").exists(), "temporary tokenizer staging folder removed")
+    check("WARNING: the SFT checkpoint was trained on the 'unknown' SFT layout" in log and ri["sft_layout"] is None
+          and ri["base_packing"] == "story", "an SFT checkpoint of unknown layout is flagged and recorded")
+    check(T.RO.steps_for(448) == 112 and T.RO.steps_for(256) == 64 and T.RO.GenConfig().capacity == 448
+          and T.RO.GenConfig().steps == 112, "default capacity 448 / 112 steps = 8 steps per decoding block, as 256 / 64 was")
+    check(T.build_parser().parse_args(["--init-from", "x"]).capacity == 448, "train CLI default capacity is 448")
 
     # reload the exported model through the ordinary inference path
     model2, tok2 = load_checkpoint(out / "final")
@@ -164,6 +169,14 @@ with tempfile.TemporaryDirectory() as d:
     check(fails(base + ["--updates", "6", "--resume", "--beta", "0.1", "--out", str(d / "B")], d / "B"), "resume refuses a changed beta")
     check(fails(base + ["--updates", "6", "--resume", "--repeat-coef", "0.5", "--out", str(d / "B")], d / "B"), "resume refuses a changed reward")
     check(fails(base + ["--updates", "6", "--resume", "--group-size", "3", "--out", str(d / "B")], d / "B"), "resume refuses a changed group size")
+    ckb = torch.load(d / "B" / "resume.pt", weights_only=False)
+    ckb["recipe"].update(capacity=256, steps=64)  # a run started under the old defaults
+    torch.save(ckb, d / "B" / "resume.pt")
+    try:
+        run(base + ["--updates", "6", "--resume", "--out", str(d / "B")], d / "B")
+        check(False, "an old-default run must refuse a changed capacity")
+    except T.RLError as e:
+        check("--capacity 256" in str(e) and "--steps 64" in str(e), f"capacity/steps refusal names the old values ({e})")
     mf = json.loads((d / "data" / "manifest.json").read_text())
     (d / "data2").mkdir()
     for f in ("rl_train.jsonl", "rl_val.jsonl", "rl_test.jsonl"):
@@ -197,6 +210,19 @@ with tempfile.TemporaryDirectory() as d:
     trr = [h for h in res_r["history"] if h["kind"] == "train"]
     check(all(h["sft_replay_loss"] is not None and math.isfinite(h["sft_replay_loss"]) and h["sft_replay_loss"] > 0 for h in trr), "SFT replay loss is computed and logged")
     check(fails(base + ["--updates", "2", "--lambda-sft", "0.1", "--out", str(d / "R2")], d / "R2"), "replay without --sft-cache is refused")
+    # a row-layout SFT checkpoint on a stream base: no warning, layouts recorded, replay uses the row layout + tail weight
+    sft_row = d / "sft_row"
+    shutil.copytree(sft, sft_row)
+    (sft_row / "run_info.json").write_text(json.dumps({"task": "sft", "base_packing": "stream",
+                                                       "recipe": {"schedule": "cosine", "layout": "row", "eos_tail_weight": 0.1}}))
+    base_row = [x if x != str(sft) else str(sft_row) for x in base]
+    res_rr, log_rr = run(base_row + ["--updates", "2", "--lambda-sft", "0.1", "--sft-cache", str(d / "sftcache"), "--replay-batch", "2",
+                                     "--eval-every", "100", "--out", str(d / "RR")], d / "RR")
+    check("WARNING" not in log_rr and "note: the base model" not in log_rr, "row-layout SFT on a stream base: no warning")
+    check(res_rr["info"]["sft_layout"] == "row" and res_rr["info"]["base_packing"] == "stream", "RL run_info records the SFT layout and base packing")
+    check(S.sft_layout(d / "RR" / "final") == "row" and S.base_packing(d / "RR" / "final") == "stream", "the layouts carry through to the RL export")
+    trrr = [h for h in res_rr["history"] if h["kind"] == "train"]
+    check(all(math.isfinite(h["sft_replay_loss"]) and h["sft_replay_loss"] > 0 for h in trrr), "row-layout replay loss is finite")
 
     # ------------------------------------------------------------ the selection gate rejects a degraded evaluation
     b0 = {"repeat4": 0.05, "finished_rate": 0.95, "uncond": 2.0}

@@ -28,10 +28,10 @@ import torch
 import ft_data as D
 import rl_common as C
 import rl_data as RD
-from dlm.evaluate import distinct_n, length_stats, repetition_rate
+from dlm.evaluate import LENGTH_WINDOWS, distinct_n, length_check, length_stats, render_length_check, repetition_rate
 from dlm.train import pick_device
 from rl_rewards import RewardConfig
-from rl_rollout import GenConfig, generate_group
+from rl_rollout import DEFAULT_CAPACITY, GenConfig, generate_group, steps_for
 
 PAIRED_METRICS = ("reward", "coverage", "all_constraints", "finished", "repeat4", "story_tokens", "empty")
 
@@ -128,15 +128,30 @@ def plain_prompt_stats(model, tok, gen: GenConfig, n: int, eval_seed: int = 0) -
             "token_repetition_rate": round(repetition_rate(seqs, 4), 4), "distinct_2": round(distinct_n(seqs, 2), 4)}
 
 
-def uncond_bound(model, cfg, pretrain_cache, device: str, amp, schedule: str = "linear", blocks: int = 512) -> float | None:
-    """Pre-training validation bound on plain stories (the forgetting guard of ft_train), None without the token cache."""
+def length_vs_window(model, tok, windows=LENGTH_WINDOWS, n: int = 30, schedule: str = "linear", temperature: float = 0.8,
+                     block_length: int = 32, seed0: int = 7000) -> dict:
+    """dlm.evaluate.length_check on plain-instruction stories: same seeds at every capacity, one token per step (steps=None),
+    so the capacity is the only thing that changes. FAIL = the story length follows the capacity (the length leak)."""
+    import ft_sample as S
+
+    def gen(w, i):
+        r = S.generate_story(model, tok, D.PLAIN_INSTRUCTION, seed=seed0 + i, max_new_tokens=w, steps=None,
+                             block_length=block_length, temperature=temperature, schedule=schedule)
+        return r["end_index"], r["gen_len"]
+    return length_check(gen, windows, n)
+
+
+def uncond_bound(model, cfg, pretrain_cache, device: str, amp, schedule: str = "linear", blocks: int = 512,
+                 packing: str = "story") -> float | None:
+    """Pre-training validation bound on plain stories (the forgetting guard of ft_train), None without the token cache.
+    `packing` = the base model's pre-training block layout (ft_sample.base_packing), so the bound is on the data it saw."""
     pre = Path(pretrain_cache).expanduser() if pretrain_cache else None
     if pre is None or not (pre / "tokens_manifest.json").is_file():
         return None
-    from dlm.data import StoryBlocks
+    from dlm.data import make_blocks
     from dlm.train import evaluate, evenly
 
-    sb = StoryBlocks(pre, "validation", cfg.seq_len)
+    sb = make_blocks(packing, pre, "validation", cfg.seq_len)
     return evaluate(model, sb, evenly(len(sb), blocks), cfg, device, amp)
 
 
@@ -182,6 +197,10 @@ def write_report(out: Path, report: dict, samples: dict) -> None:
           f"RL {fmt(report['summary']['rl']['forward_calls_mean'])} / {fmt(report['summary']['rl']['seconds_per_sample'])} s."]
     if report.get("retention"):
         L += ["", "## Retention", "", "```json", json.dumps(report["retention"], indent=1), "```"]
+    for label, lc in (report.get("length_check") or {}).items():
+        part = render_length_check(lc)
+        part[1] = part[1].replace("unconditional Stories", f"plain-instruction stories, {label} model, one token per step")
+        L += part
     L += ["", "These metrics are proxies (coverage is not coherence): read `samples.jsonl` pairs by eye before concluding anything."]
     (out / "report.md").write_text("\n".join(L) + "\n")
 
@@ -194,7 +213,8 @@ def run_eval(a) -> dict:
     if sft_id["tokenizer_sha256"] != rl_id["tokenizer_sha256"] and not a.tokenizer_dir:
         raise C.IdentityError("the SFT and RL checkpoints carry different tokenizers")
     schedule = sft_id["schedule"] if a.schedule == "auto" else a.schedule
-    gen = GenConfig(capacity=a.capacity, steps=a.steps, block_length=a.block_length, temperature=a.temperature, schedule=schedule)
+    gen = GenConfig(capacity=a.capacity, steps=a.steps or steps_for(a.capacity, a.block_length), block_length=a.block_length,
+                    temperature=a.temperature, schedule=schedule)
     reward_cfg = RewardConfig()
     manifest = RD.load_manifest(a.data)
     prompts = RD.load_prompts(a.data, a.split)[: a.n]
@@ -218,6 +238,13 @@ def run_eval(a) -> dict:
             if ub is not None:
                 ret[label]["uncond_validation_bound"] = round(ub, 4)
         report["retention"] = ret
+    if a.length_n > 0:  # does story length follow the response capacity? steps=None so only the window changes
+        windows = [int(x) for x in str(a.length_windows).split(",") if x.strip()]
+        report["length_check"] = {}
+        for label, model in (("sft", sft_model), ("rl", rl_model)):
+            print(f"length vs window {windows} with {label} ...", flush=True)
+            report["length_check"][label] = length_vs_window(model, tok, windows, a.length_n, schedule, a.temperature,
+                                                             a.block_length)
     write_report(Path(a.out), report, res)
     print(f"wrote {a.out}/report.md", flush=True)
     return report
@@ -232,13 +259,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n", type=int, default=100)
     p.add_argument("--samples-per-prompt", type=int, default=1)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--capacity", type=int, default=256)
-    p.add_argument("--steps", type=int, default=64)
+    p.add_argument("--capacity", type=int, default=DEFAULT_CAPACITY)
+    p.add_argument("--steps", type=int, default=0, help="total denoising steps per rollout, spread over decoding blocks (0 = 8 per decoding block: 112 at 448 slots)")
     p.add_argument("--block-length", type=int, default=32)
     p.add_argument("--temperature", type=float, default=0.8)
     p.add_argument("--schedule", choices=("auto", "linear", "cosine"), default="auto")
     p.add_argument("--bootstrap", type=int, default=2000)
     p.add_argument("--retention-n", type=int, default=0, help="plain-prompt stories per model for the retention probe (0 = skip)")
+    p.add_argument("--length-windows", default=",".join(map(str, LENGTH_WINDOWS)), help="comma list of capacities for the length check")
+    p.add_argument("--length-n", type=int, default=0, help="plain-prompt stories per capacity and model for the length check (0 = skip)")
     p.add_argument("--pretrain-cache", type=Path, default=_rlpath.DLM_ROOT / "data" / "tokens")
     p.add_argument("--tokenizer-dir", type=Path, default=None)
     p.add_argument("--out", type=Path, default=_rlpath.RL_DIR / "reports" / "rl_vs_sft")

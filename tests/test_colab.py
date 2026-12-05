@@ -187,6 +187,9 @@ def _main():
     ok("--steps $STEPS" in order[real] and "--schedule $NOISE_SCHEDULE" in order[real], "the real run takes STEPS and NOISE_SCHEDULE from cell 1")
     ok(all(f"{n} = " in order[0] for n in ("STEPS", "NOISE_SCHEDULE", "RUN_NAME")) and "STEPS = 25_000" in order[0] and 'NOISE_SCHEDULE = "cosine"' in order[0], "cell 1 has STEPS / NOISE_SCHEDULE / RUN_NAME (25,000 steps, cosine)")
     ok(not any("pretrain_base" in s_ for s_ in order), "no cell hard-codes the old run folder: everything uses RUN")
+    ok("--packing $PACKING" in order[real] and 'PACKING = "stream"' in order[0] and 'INIT_FROM = ""' in order[0],
+       "the real run takes PACKING (default stream, the length-leak fix) and INIT_FROM (default: from scratch) from cell 1")
+    ok('RUN_NAME = "pretrain_stream_cosine"' in order[0], "a new run folder for the stream layout (resume refuses a changed recipe)")
     ok("run=RUN_NAME" in last, "the end-of-session cell checks the same run folder")
     gen = next(s_ for s_ in order if s_.startswith("# 10b"))
     ok(gen.count("--schedule $NOISE_SCHEDULE") == 2, "generation uses the training noise schedule")

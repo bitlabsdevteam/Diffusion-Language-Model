@@ -50,7 +50,7 @@ def build_prep_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-test", type=int, default=500)
     p.add_argument("--conditions", default="words", help="comma list of: " + ",".join(RD.CONDITIONS))
     p.add_argument("--scan-train", type=int, default=100_000, help="usable train records scanned (streaming) before sampling")
-    p.add_argument("--capacity", type=int, default=256)
+    p.add_argument("--capacity", type=int, default=448, help="response slots the prompts must leave room for (= rl_rollout.DEFAULT_CAPACITY)")
     p.add_argument("--seq-len", type=int, default=512)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--force", action="store_true")

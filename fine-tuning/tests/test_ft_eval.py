@@ -72,4 +72,30 @@ rep = {"base_ckpt": "b", "sft_ckpt": "s", "n_per_condition": 2, "seed": 0, "gen"
 md = E.render_markdown(rep)
 check("required words present | 0.5 | 0.9 | +0.400" in md and "drift +0.0500" in md, "markdown has headline delta and drift")
 
+
+# -- length vs window: rendered per model, and the real check runs on a tiny model
+lc = {"windows": [128, 480], "n": 2, "rows": [
+    {"window": 128, "finished_rate": 0.5, "median": 120, "p90": 125, "edge_share": 0.5, "unfinished_share": 0.5},
+    {"window": 480, "finished_rate": 1.0, "median": 470, "p90": 478, "edge_share": 0.9, "unfinished_share": 0.0}],
+    "verdict": {"follows_window": True, "rule": "r", "edge_share_largest": 0.9, "median_growth": 3.9}}
+md2 = E.render_markdown(dict(rep, length_check={"base": lc, "sft": lc}, uncond_layout="stream"))
+check("plain-instruction stories, sft model" in md2 and "FAIL: length follows the window" in md2,
+      "markdown has a length-vs-window section per model")
+check("'stream' pre-training layout" in md2, "forgetting guard names the base model's layout")
+import json  # noqa: E402
+import torch  # noqa: E402
+from tokenizers import Tokenizer  # noqa: E402
+from dlm.model import DLMConfig, DiffusionTransformerLM  # noqa: E402
+tk = Tokenizer.from_file(str(_path.DLM_ROOT / "tokenizer" / "tokenizer.json"))
+torch.manual_seed(0)
+tiny = DiffusionTransformerLM(DLMConfig.from_preset("tiny", vocab_size=8192, seq_len=64, pad_id=0, mask_id=4))
+res = E.sft_length_check(tiny, tk, windows=(12, 24), n=2)
+check([r["window"] for r in res["rows"]] == [12, 24] and res["n"] == 2 and "follows_window" in res["verdict"],
+      f"sft_length_check runs on a model ({res['verdict']})")
+with tempfile.TemporaryDirectory() as d2:
+    d2 = Path(d2)
+    check(S.base_packing(d2) == "story", "a base without run_info is a story-layout base")
+    (d2 / "run_info.json").write_text(json.dumps({"recipe": {"packing": "stream"}}))
+    check(S.base_packing(d2) == "stream", "base_packing reads run_info recipe")
+
 exit_with("test_ft_eval")

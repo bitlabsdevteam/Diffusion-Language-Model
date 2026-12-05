@@ -43,10 +43,18 @@ def render_sft_card(repo_id: str, license: str, base_model: str | None, run_info
     r = (run_info or {}).get("recipe", {}) or {}
     steps, bs, lr = r.get("steps"), r.get("batch_size"), r.get("lr")
     method = "full fine-tune" if not r.get("lora_r") else f"LoRA (rank {r['lora_r']})"
+    layout = r.get("layout", "packed") if run_info else None
+    layout_text = {"row": "one example per row, extra `[EOS]` up to a random visible length (weight "
+                          f"{r.get('eos_tail_weight', 'unknown')}), then `[PAD]`",
+                   "packed": "whole examples packed into blocks, the rest `[PAD]`"}.get(layout, "unknown")
+    flaw = ("- **Known flaw (packed SFT layout):** every training story ended where the visible data ended, so the model tends to end "
+            "its story at the edge of whatever window it is given (`max_new_tokens`), not where the story would naturally end.\n"
+            if layout == "packed" else "")
     recipe = ("| | |\n|---|---|\n"
               f"| Method | {method}, masked-diffusion loss on the response only, prompt never masked |\n"
               f"| Steps / batch size | {steps if steps is not None else 'unknown'} / {bs if bs is not None else 'unknown'} blocks of {r.get('seq_len', 512)} tokens |\n"
               f"| Peak learning rate | {lr if lr is not None else 'unknown'} (warmup {r.get('warmup', 'unknown')}, cosine decay) |\n"
+              f"| Data layout | {layout_text} |\n"
               f"| Training examples | {r.get('train_examples', 'unknown')} |\n"
               f"| Base model | {base_model or 'unknown'} |\n")
     final = (run_info or {}).get("final_val_bound")
@@ -72,6 +80,7 @@ learning model, built with [this code](https://github.com/bitlabsdevteam/Diffusi
 - **Not suitable for:** general chat or question answering (the vocabulary and knowledge are TinyStories-only), factual tasks, other
   languages, or anything safety-critical. Instructions outside the four field types are not expected to work.
 - Adherence to BadEnding / MoralValue / Twist features was **not measured** (it needs a judge model).
+{flaw}
 
 ## Training data
 

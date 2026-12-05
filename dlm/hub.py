@@ -85,6 +85,19 @@ def _read_json(path: Path):
 def render_card_body(repo_id: str, name: str, model_info: dict, cfg: dict, run_info: dict | None, report: dict | None,
                      tok_manifest: dict | None, epochs: float | None) -> str:
     n_params = model_info["parameters"]
+    packing = ((run_info or {}).get("recipe") or {}).get("packing", "story")  # runs made before the option were "story"
+    if packing == "stream":
+        long_note = ("Stories longer than 512 tokens were split across training blocks, so outputs that long are rarely seen "
+                     "in one piece.")
+        layout = ("read as one shuffled token stream that was cut into blocks of 512 tokens (Stories cross block edges, as in "
+                  "LLaDA's pre-training); nothing is protected from masking, and 1% of blocks were cut to a random length.")
+        length_note = ""
+    else:
+        long_note = ("Stories longer than 512 tokens (about 3.4% of the training Stories) were dropped, so long outputs are "
+                     "untested.")
+        layout = ("packed with other whole Stories into blocks of 512 tokens; the prompt part of every Story is never masked.")
+        length_note = (" **Known flaw:** this block layout reveals where every Story ends, so the model ends each Story at the "
+                       "end of whatever window it is given: Story length follows `max_new_tokens`, not the content.")
     lines = [
         f"# {name}", "",
         f"A small **masked diffusion language model** ({n_params / 1e6:.1f}M parameters) trained from scratch on the "
@@ -109,15 +122,14 @@ def render_card_body(repo_id: str, name: str, model_info: dict, cfg: dict, run_i
         "languages, or anything safety-critical.", "",
         "**Limitations:** the model is tiny and its vocabulary and style are those of simple children's stories. It can "
         "repeat or loop and may not finish a Story inside the window. TinyStories is synthetic text written by GPT-3.5 and "
-        "GPT-4, so the model inherits that text's style and biases. Stories longer than 512 tokens (about 3.4% of the "
-        "training Stories) were dropped, so long outputs are untested.", "",
+        "GPT-4, so the model inherits that text's style and biases. " + long_note + length_note, "",
         "## Training data", "",
         f"[{DATASET}](https://huggingface.co/datasets/{DATASET})"
         + (f", revision `{tok_manifest['params']['phase0_revision']}`" if tok_manifest else "")
         + " (about 2.1M training Stories). Preprocessing: empty Stories dropped; about 6% of Stories contained garbled "
         "quotes (mojibake such as `Donâ€™t`), which were repaired, and curly quotes were folded to plain ones; each Story "
         "was wrapped in a fixed chat template (`<|user|>`, \"Write a short story.\", `<|assistant|>`, the Story, `<|end|>`) "
-        "and packed with other whole Stories into blocks of 512 tokens; the prompt part of every Story is never masked. "
+        "and " + layout + " "
         "The dataset is released under CDLA-Sharing-1.0.", "",
         "## Training procedure", "",
     ]
@@ -138,6 +150,7 @@ def render_card_body(repo_id: str, name: str, model_info: dict, cfg: dict, run_i
             f"{r['weight_decay']} on matrices only, gradient clipping {r['clip']} |",
             f"| Learning-rate schedule | {r['warmup']:,} warmup steps, then cosine decay to {r['min_lr_ratio']:.0%} of the peak |",
             f"| Noise schedule | {r['schedule']} |",
+            f"| Block layout | {packing}" + (f", from `{Path(r['init_from']).name}`" if r.get("init_from") else "") + " |",
             f"| Precision / device | {run_info.get('precision', '?')} / {run_info.get('device', '?')} |",
             f"| Seed | {r['seed']} |"]
         if run_info.get("steps_per_second") and not stopped:
@@ -170,6 +183,19 @@ def render_card_body(repo_id: str, name: str, model_info: dict, cfg: dict, run_i
                          f"{s['repetition_rate']:.1%} | {'n/a' if ppl is None else f'{ppl:.1f}'} |")
         lines += ["", "The GPT-2 perplexity is only meaningful relative to the real-Stories row. The full report and fixed-seed "
                   "samples are in `eval/`."]
+        if L.get("stream_layout"):
+            S = L["stream_layout"]
+            lines += ["", f"On the stream layout (a token stream cut into 512-token blocks, nothing given) the validation bound is "
+                      f"{S['nats_per_token']:.3f} nats per token (token-frequency baseline {S['unigram_baseline_nats_per_token']:.3f})."]
+        lc = report.get("length_check")
+        if lc and lc.get("rows"):
+            v = lc["verdict"]
+            lines += ["", "Story length against the generation window (unconditional Stories):", "",
+                      "| window (new tokens) | length median | ends at the window edge |", "|---|---|---|"]
+            lines += [f"| {r['window']} | {r['median']} | {r['edge_share']:.0%} |" for r in lc["rows"]]
+            if v.get("follows_window") is not None:
+                lines += ["", "Story length **follows the window** (the model fills whatever space it is given)."
+                          if v["follows_window"] else "Story length does not follow the window."]
     else:
         lines.append("No evaluation report was available when this card was written.")
     lines += [

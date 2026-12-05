@@ -107,6 +107,9 @@ class ScriptedLogits(nn.Module):
 
 
 table = [int(t) for t in torch.randint(10, 100, (L,))]
+for i in range(1, L):  # no two neighbours equal (incl. the roll's wrap-around), else a shifted target is still "right" (flaky)
+    while table[i] == table[i - 1] or (i == L - 1 and table[i] == table[0]):
+        table[i] = 10 + (table[i] - 9) % 90
 sm = ScriptedLogits(table)
 aligned = torch.tensor([table] * B)
 lp = O.selected_token_logps(sm, view, am, aligned, loss_mask)

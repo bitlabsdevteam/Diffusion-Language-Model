@@ -21,6 +21,15 @@ Decisions (grilled 2026-11-22, see PRD.md Phase 7):
     k tokens per step = every decoding block takes ceil(block / k) steps (one global pass: ceil(gen_len / k)); with
     15 decoding blocks the minimum is therefore 15 model calls.
   * Throughput (one Story at a time): milliseconds per model call, seconds per Story, Story tokens per second.
+  * Length check (added 2026-12-05): unconditional Stories at several windows (max_new_tokens 128 / 256 / 480, 50
+    each). For each window: median / p90 length, finished rate and the share of Stories that end within 3 tokens of the
+    window edge. Verdict "length follows the window" when, at the largest window, 10% or more end at the edge or the
+    median grew 20% or more from the next window. A model trained on whole-Story blocks (packing "story") fails it: it
+    ends every Story at the window edge. The finished rate and length of the headline rows mean little for such a model.
+  * Two likelihood layouts: "story" (whole Stories + [PAD], [BOS]+header given; the old training layout, which also
+    shows where every Story ends) and "stream" (LLaDA's layout: a token stream cut every seq_len tokens, nothing
+    given). Both are reported for every model so models trained on different layouts can be compared; each has its
+    own unigram baseline (story: tokens after the header; stream: every token).
 No AR baseline, no LLM judge, no target numbers yet: you set targets after the first real report.
 """
 from __future__ import annotations
@@ -40,7 +49,7 @@ import numpy as np
 import torch
 
 from dlm import diffusion as df
-from dlm.data import CACHE_MANIFEST, HEADER, StoryBlocks
+from dlm.data import CACHE_MANIFEST, HEADER, StoryBlocks, StreamBlocks
 from dlm.download import default_out_dir
 from dlm.sample import DEFAULT_BLOCK, DEFAULT_MAX_NEW, DEFAULT_TEMPERATURE, generate_text, load_checkpoint, specials
 from dlm.train import evenly, make_amp, make_batch, pick_device
@@ -50,6 +59,12 @@ DECODINGS = (DEFAULT_BLOCK, 0)  # decoding-block length; 0 = one global pass
 SCHEDULES = ("linear", "cosine")
 HEADLINE = {"tokens_per_step": 1, "block_length": DEFAULT_BLOCK, "schedule": "linear"}
 PROMPT_WORDS = 8
+LENGTH_WINDOWS = (128, 256, 480)
+EDGE_TOKENS = 3        # a Story "ends at the edge" when it ends within this many slots of the window end
+EDGE_SHARE_MAX = 0.10  # pass: fewer than 10% of Stories end at the edge of the largest window ...
+MEDIAN_GROWTH_MAX = 1.5  # ... and the median grows less than 50% from the next-largest window. Calibrated 2026-12-05: the
+# published story-block base gives 1.885 (100% at the edge, n=20); a model with the real length distribution gives at most
+# about 1.27 at n=20 (p99 of 4,000 simulated draws from the validation lengths), so 1.5 has no false FAILs at n >= 20
 
 
 # ---------------------------------------------------------------- metrics on token sequences (pure, unit-tested)
@@ -170,12 +185,13 @@ def elbo_bound(model, blocks: StoryBlocks, cfg, device, amp, block_indices: list
             "blocks": len(block_indices), "draws": draws, "per_draw": per_draw}
 
 
-def unigram_baseline(cache_dir) -> float:
+def unigram_baseline(cache_dir, all_tokens: bool = False) -> float:
     """Cross-entropy (nats/token) of a model that knows only train token frequencies, on the validation tokens that
-    are not protected prompt tokens. Add-one smoothing; every validation Story counts."""
+    are not protected prompt tokens (all_tokens=True: on every token, the stream layout where nothing is given).
+    Add-one smoothing; every validation Story counts."""
     cache_dir = Path(cache_dir)
     m = json.loads((cache_dir / CACHE_MANIFEST).read_text())
-    V, pps = m["vocab_size"], m["protected_per_story"]
+    V, pps = m["vocab_size"], (0 if all_tokens else m["protected_per_story"])
 
     def prefix_idx(offs):
         return (offs[:-1, None] + np.arange(pps)[None, :]).ravel()
@@ -192,6 +208,70 @@ def unigram_baseline(cache_dir) -> float:
     keep = np.ones(len(va), dtype=bool)
     keep[prefix_idx(va_offs)] = False
     return float(-np.log(p[va[keep].astype(np.int64)]).mean())
+
+
+# ---------------------------------------------------------------- length vs window
+def length_rows(results: dict) -> list[dict]:
+    """results: {window: [(end_index or None, gen_len), ...]} -> one row per window (pure, unit-tested).
+    Unfinished Stories count with length gen_len and are reported separately from those ending at the edge."""
+    rows = []
+    for w in sorted(results):
+        res = results[w]
+        n = len(res)
+        lens = [gl if e is None else e for e, gl in res]
+        fin = sum(1 for e, _ in res if e is not None)
+        edge = sum(1 for e, gl in res if e is not None and gl - 1 - e <= EDGE_TOKENS)  # <= 3 slots left after the end token
+        st = length_stats(lens)
+        rows.append({"window": w, "gen_len": max((gl for _, gl in res), default=w), "n": n,
+                     "finished_rate": round(fin / n, 4) if n else 0.0, "median": st["median"], "p90": st["p90"],
+                     "mean": st["mean"], "edge_share": round(edge / n, 4) if n else 0.0,
+                     "unfinished_share": round((n - fin) / n, 4) if n else 0.0})
+    return rows
+
+
+def length_verdict(rows: list[dict]) -> dict:
+    """Does Story length follow the window? Needs at least two windows (pure, unit-tested)."""
+    if len(rows) < 2:
+        return {"follows_window": None, "reason": "needs at least two windows"}
+    big, prev = rows[-1], rows[-2]
+    growth = big["median"] / max(prev["median"], 1)
+    follows = big["edge_share"] >= EDGE_SHARE_MAX or growth >= MEDIAN_GROWTH_MAX
+    return {"follows_window": follows, "edge_share_largest": big["edge_share"], "median_growth": round(growth, 3),
+            "rule": f"fails when >= {EDGE_SHARE_MAX:.0%} end within {EDGE_TOKENS} tokens of the largest window's edge "
+                    f"or its median is >= {MEDIAN_GROWTH_MAX:.1f}x the next window's"}
+
+
+def length_check(gen_fn, windows=LENGTH_WINDOWS, n: int = 50) -> dict:
+    """gen_fn(window, i) -> (end_index or None, gen_len) for the i-th sample at `window` new tokens. Returns
+    {"windows", "n", "rows", "verdict"}. Shared by base, SFT and RL evaluation."""
+    results = {w: [gen_fn(w, i) for i in range(n)] for w in windows}
+    rows = length_rows(results)
+    return {"windows": list(windows), "n": n, "rows": rows, "verdict": length_verdict(rows)}
+
+
+def base_length_check(model, tok, windows=LENGTH_WINDOWS, n: int = 50, schedule: str = "linear",
+                      temperature: float = DEFAULT_TEMPERATURE, seed0: int = 5000) -> dict:
+    """Unconditional Stories (seeds seed0 + i, the same seeds at every window)."""
+    def gen(w, i):
+        r = generate_text(model, tok, "", seed=seed0 + i, max_new_tokens=w, temperature=temperature, schedule=schedule)
+        return r["end_index"], r["gen_len"]
+    return length_check(gen, windows, n)
+
+
+def render_length_check(lc: dict) -> list[str]:
+    v = lc["verdict"]
+    out = ["", f"## Story length vs window ({lc['n']} unconditional Stories per window)\n",
+           "| window | finished | length median / p90 | ends at the window edge | unfinished |", "|---|---|---|---|---|"]
+    for r in lc["rows"]:
+        out.append(f"| {r['window']} | {r['finished_rate']:.0%} | {r['median']} / {r['p90']} | {r['edge_share']:.0%} | "
+                   f"{r['unfinished_share']:.0%} |")
+    if v["follows_window"] is None:
+        out.append(f"\nVerdict: n/a ({v['reason']}).")
+    else:
+        out.append(f"\nVerdict: **{'FAIL: length follows the window' if v['follows_window'] else 'pass: length does not follow the window'}** "
+                   f"({v['rule']}; here {v['edge_share_largest']:.0%} at the edge, median growth {v['median_growth']}x). "
+                   "Real validation Stories: median about 198 tokens, p90 about 333.")
+    return out
 
 
 # ---------------------------------------------------------------- real Stories (reference rows, prompts)
@@ -311,6 +391,15 @@ def build_report(model, tok, cache: Path, ckpt: Path, a, device: str) -> tuple[d
         own = elbo_bound(model, val, cfg, device, amp, idx, a.draws, train_schedule)
         like["own_schedule"] = {"schedule": train_schedule, "nats_per_token": own["nats_per_token"],
                                 "bits_per_char": bits_per_char(own["total_nats"], chars)}
+    like["layout"] = "story"
+    like["train_packing"] = info.get("recipe", {}).get("packing", "story" if info else None)
+    sval = StreamBlocks(cache, "validation", cfg.seq_len)
+    sidx = evenly(len(sval), a.max_val_blocks) if a.max_val_blocks else list(range(len(sval)))
+    print(f"likelihood (stream layout): {len(sidx):,} validation blocks x {a.draws} draws ...", flush=True)
+    sb = elbo_bound(model, sval, cfg, device, amp, sidx, a.draws, "linear")
+    like["stream_layout"] = {"nats_per_token": sb["nats_per_token"], "blocks": sb["blocks"],
+                             "draw_spread_nats": max(sb["per_draw"]) - min(sb["per_draw"]),
+                             "unigram_baseline_nats_per_token": unigram_baseline(cache, all_tokens=True)}
     scorer = None if a.no_gpt2 else gpt2_scorer(device)
 
     rng = random.Random(0)
@@ -330,6 +419,12 @@ def build_report(model, tok, cache: Path, ckpt: Path, a, device: str) -> tuple[d
     texts_for_md["unconditional"] = [s["text"] for s in uncond["samples"][:10]]
     texts_for_md["continue"] = [(s["prompt"], s["text"]) for s in cont["samples"][:5]]
 
+    length = None
+    if a.length_n > 0:
+        windows = tuple(sorted(set(a.length_windows)))
+        print(f"length check: {a.length_n} Stories at windows {windows} ...", flush=True)
+        length = base_length_check(model, tok, windows, a.length_n, schedule=train_schedule)
+
     sweep = []
     if a.sweep:
         todo = sweep_settings()
@@ -348,7 +443,7 @@ def build_report(model, tok, cache: Path, ckpt: Path, a, device: str) -> tuple[d
                            "max_new_tokens": a.max_new_tokens, "temperature": DEFAULT_TEMPERATURE,
                            "sweep": a.sweep, "sweep_n": a.sweep_n, "max_val_blocks": a.max_val_blocks,
                            "gpt2_perplexity": scorer is not None},
-              "likelihood": like, "headline": headline, "sweep": sweep}
+              "likelihood": like, "headline": headline, "length_check": length, "sweep": sweep}
     return report, {**texts_for_md, "sweep": [(setting_label(r["setting"]), r.get("first_texts", [])) for r in sweep]}
 
 
@@ -362,10 +457,15 @@ def render_markdown(rep: dict) -> str:
            f"device {rep['device']} ({rep['precision']}) | {rep['created_at']}\n",
            "## Likelihood (validation ELBO bound)\n",
            "| metric | value |\n|---|---|",
-           f"| nats per token (linear schedule) | **{L['nats_per_token']:.4f}** |",
+           f"| {'story layout: ' if 'stream_layout' in L else ''}nats per token (linear schedule) | **{L['nats_per_token']:.4f}** |",
            f"| bits per character | **{_f(L['bits_per_char'], 4)}** |",
            f"| unigram baseline (nats/token) | {L['unigram_baseline_nats_per_token']:.4f} |",
            f"| blocks x noise draws | {L['blocks']:,} x {L['draws']} (draw-to-draw spread {L['draw_spread_nats']:.4f} nats) |"]
+    if "stream_layout" in L:
+        S = L["stream_layout"]
+        out[1] = "## Likelihood (validation ELBO bound)\n\nStory layout = whole Stories + [PAD], header given (the old training layout). Stream layout = LLaDA's: a token stream cut every 512 tokens, nothing given. The model was trained on the " + f"`{L.get('train_packing') or 'unknown'}` layout.\n"
+        out.append(f"| stream layout: nats per token (linear schedule) | **{S['nats_per_token']:.4f}** "
+                   f"(unigram baseline {S['unigram_baseline_nats_per_token']:.4f}, {S['blocks']:,} blocks) |")
     if "own_schedule" in L:
         o = L["own_schedule"]
         out.append(f"| under its own schedule ({o['schedule']}) | {o['nats_per_token']:.4f} nats/token, {_f(o['bits_per_char'], 4)} bits/char |")
@@ -389,6 +489,8 @@ def render_markdown(rep: dict) -> str:
             out.append(f"| {setting_label(r['setting'])} | {s['n']} | {s['finished_rate']:.0%} | {s['length']['median']} | "
                        f"{s['distinct_2']:.3f} | {s['repetition_rate']:.1%} | {s['collapse_rate']:.0%} | {_f(r['gen_ppl'], 1)} | "
                        f"{t['ms_per_call']} | {t['seconds_per_story']} |")
+    if rep.get("length_check"):
+        out += render_length_check(rep["length_check"])
     t = h["unconditional"]["throughput"]
     out += ["", "## Throughput (headline setting, one Story at a time; timings vary from run to run)\n",
             f"{t['ms_per_call']} ms per model call, {t['seconds_per_story']} s per Story, "
@@ -425,6 +527,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sweep", action="store_true", help="also run the 24-setting decoding sweep (long)")
     p.add_argument("--sweep-n", type=int, default=50, help="Stories per sweep setting")
     p.add_argument("--no-gpt2", action="store_true", help="skip the GPT-2 reference perplexity")
+    p.add_argument("--length-windows", type=lambda x: tuple(int(v) for v in x.split(",")), default=LENGTH_WINDOWS,
+                   help="windows (max_new_tokens) for the length check, comma-separated (default 128,256,480)")
+    p.add_argument("--length-n", type=int, default=50, help="Stories per window for the length check (0 = skip)")
     p.add_argument("--device", default="auto", help="auto | cuda | mps | cpu")
     return p
 

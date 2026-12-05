@@ -187,7 +187,8 @@ def main():
         tiny.save_pretrained(ckpt)
         shutil.copytree(tok_dir, ckpt / "tokenizer")
         base = ["--ckpt", str(ckpt), "--cache", str(cache), "--n-stories", "6", "--n-prompts", "3", "--draws", "2",
-                "--max-val-blocks", "20", "--max-new-tokens", "30", "--no-gpt2", "--device", "cpu"]
+                "--max-val-blocks", "20", "--max-new-tokens", "30", "--no-gpt2", "--device", "cpu",
+                "--length-windows", "12,24", "--length-n", "3"]
 
         def cli(*args):
             out_, err_ = io.StringIO(), io.StringIO()
@@ -212,8 +213,16 @@ def main():
            and rep1["headline"]["reference_real_stories"]["stats"]["n"] == 6, "sample counts")
         ok(rep1["headline"]["reference_real_stories"]["stats"]["finished_rate"] == 1.0, "real Stories all 'finish'")
         ok(rep1["sweep"] == [] and rep1["settings"]["gpt2_perplexity"] is False, "no sweep / GPT-2 unless asked")
+        lc = rep1["length_check"]
+        ok(lc["windows"] == [12, 24] and [r["n"] for r in lc["rows"]] == [3, 3] and lc["verdict"]["follows_window"] in (True, False),
+           "length check: one row per window with a verdict")
+        S = rep1["likelihood"]["stream_layout"]
+        ok(S["nats_per_token"] > 0 and S["unigram_baseline_nats_per_token"] > 0 and rep1["likelihood"]["layout"] == "story",
+           "stream-layout likelihood reported next to the story layout")
+        ok(rep1["likelihood"]["train_packing"] is None, "no run_info: the training layout is unknown")
         md = (run / "eval" / "report.md").read_text()
-        ok(all(s in md for s in ("## Likelihood", "bits per character", "unigram baseline", "real validation Stories", "## Throughput")), "report.md sections")
+        ok(all(s in md for s in ("## Likelihood", "bits per character", "unigram baseline", "real validation Stories", "## Throughput",
+                                 "## Story length vs window", "stream layout", "Verdict:")), "report.md sections")
         sm = (run / "eval" / "samples.md").read_text()
         ok("Real validation Stories" in sm and "seed 0." in sm and "**prompt:**" in sm, "samples.md sections")
         first_md = (run / "eval" / "report.md").read_text()
@@ -246,6 +255,26 @@ def main():
         calls = {ev.setting_label(r["setting"]): r["throughput"]["model_calls"] for r in rep2["sweep"]}
         ok(calls["1 tok/step, global, linear"] > calls["8 tok/step, global, linear"] > calls["32 tok/step, global, linear"],
            "fewer model calls with more tokens per step")
+
+        # length check logic on hand-made results
+        rows = ev.length_rows({100: [(97, 100), (96, 100), (None, 100), (40, 100)], 200: [(197, 200), (198, 200), (195, 200), (60, 200)]})
+        ok([r["window"] for r in rows] == [100, 200] and rows[0]["edge_share"] == 0.5 and rows[0]["unfinished_share"] == 0.25
+           and rows[0]["finished_rate"] == 0.75, "length_rows: edge, unfinished and finished shares")
+        ok(rows[1]["median"] == 197 and rows[1]["edge_share"] == 0.5, "length_rows: median and edge share at 200")
+        ok(ev.length_verdict(rows)["follows_window"] is True, "a model that ends at the edge fails the check")
+        natural = ev.length_rows({256: [(180, 256), (200, 256), (150, 256), (210, 256)], 480: [(190, 480), (205, 480), (160, 480), (200, 480)]})
+        v = ev.length_verdict(natural)
+        ok(v["follows_window"] is False and v["edge_share_largest"] == 0.0, "natural lengths pass the check")
+        grow = ev.length_rows({256: [(100, 256)] * 4, 480: [(160, 480)] * 4})
+        ok(ev.length_verdict(grow)["follows_window"] is True, "a median that grows 60% with the window fails, even away from the edge")
+        noisy = ev.length_rows({256: [(100, 256)] * 4, 480: [(130, 480)] * 4})
+        ok(ev.length_verdict(noisy)["follows_window"] is False, "30% growth is within sampling noise at n=20 (threshold 1.5x) and passes")
+        ok(ev.length_verdict(rows[:1])["follows_window"] is None, "one window: no verdict")
+        calls_lc = []
+        out_lc = ev.length_check(lambda w, i: (calls_lc.append((w, i)), (w // 2, w))[1], (50, 10), n=2)
+        ok(calls_lc == [(50, 0), (50, 1), (10, 0), (10, 1)] and [r["window"] for r in out_lc["rows"]] == [10, 50],
+           "length_check calls the generator per window and sample; rows sorted by window")
+        ok(ev.unigram_baseline(cache, all_tokens=True) != ev.unigram_baseline(cache), "two unigram baselines (stream counts every token)")
 
         # errors
         ok(cli("--ckpt", str(root / "nope"), "--cache", str(cache))[0] == 1, "missing checkpoint -> exit 1")

@@ -42,6 +42,7 @@ import rl_common as C
 import rl_data as RD
 import rl_eval as EV
 import rl_objective as O
+import ft_sample as S
 import rl_rollout as RO
 from dlm import diffusion as df
 from dlm.evaluate import distinct_n
@@ -210,13 +211,13 @@ def batch_metrics(groups: list[dict]) -> dict:
 
 
 # ------------------------------------------------------------------ evaluation + selection
-def run_eval(actor, tok, val_prompts, gen, reward_cfg, a, device, amp, pretrain_cache) -> dict:
+def run_eval(actor, tok, val_prompts, gen, reward_cfg, a, device, amp, pretrain_cache, packing: str = "story") -> dict:
     samples = EV.evaluate_policy(actor, tok, val_prompts, gen, reward_cfg, a.eval_seed)
     s = EV.summarize(samples)
     entry = {"reward": s["reward"], "coverage": s["coverage"], "all_constraints_rate": s["all_constraints_rate"], "all_words_rate": s["all_words_rate"],
              "finished_rate": s["finished_rate"], "empty_rate": s["empty_rate"], "repeat4": s["repeat4"], "story_tokens_median": s["story_tokens"]["median"],
              "distinct_2": s["distinct_2"], "token_repetition_rate": s["token_repetition_rate"], "n": s["n"]}
-    ub = EV.uncond_bound(export_model(actor), actor.config, pretrain_cache, device, amp)
+    ub = EV.uncond_bound(export_model(actor), actor.config, pretrain_cache, device, amp, packing=packing)
     if ub is not None:
         entry["uncond"] = ub
     return entry
@@ -287,6 +288,14 @@ def run_rl(a, out: Path) -> dict:
         a.schedule = init_id["schedule"]
     if a.capacity + 1 >= cfg.seq_len:
         raise RLError(f"--capacity {a.capacity} leaves no room for a prompt in the model window {cfg.seq_len}")
+    if not a.steps:
+        a.steps = RO.steps_for(a.capacity, a.block_length)
+    sft_layout, base_packing = S.sft_layout(init), S.base_packing(init)
+    if sft_layout != "row":
+        print(f"WARNING: the SFT checkpoint was trained on the {sft_layout or 'unknown'!r} SFT layout, not 'row': it learned to end its "
+              "story at the edge of the visible data, so RL inherits that habit (re-train SFT with --layout row first)", flush=True)
+    if base_packing != "stream":
+        print(f"note: the base model behind it was pre-trained on {base_packing!r} blocks (the length leak); 'stream' fixes it", flush=True)
     reference.requires_grad_(False)
     reference.eval()
     n_trainable = None
@@ -319,7 +328,13 @@ def run_rl(a, out: Path) -> dict:
         if not a.sft_cache:
             raise RLError("--lambda-sft > 0 needs --sft-cache (the SFT cache built by fine-tuning/run_ft.py prep)")
         import ft_data as D
-        replay_stream = D.SftStream(D.SftCache(a.sft_cache, "train"), tok, min(512, cfg.seq_len), a.seed, D.DEFAULT_PLAIN_PROB)
+        # replay on the SFT layout the checkpoint was trained on, with its tail weight (row) or plain loss (packed)
+        replay_layout = "row" if sft_layout == "row" else "packed"
+        replay_stream = D.SftStream(D.SftCache(a.sft_cache, "train"), tok, min(512, cfg.seq_len), a.seed, D.DEFAULT_PLAIN_PROB,
+                                    layout=replay_layout)
+        replay_stream.eos_id = tok.token_to_id("[EOS]")
+        replay_stream.tail_weight = (((S._run_info(init) or {}).get("recipe") or {}).get("eos_tail_weight", 0.1)
+                                     if replay_layout == "row" else 1.0)
 
     history: list[dict] = []
     best = None
@@ -329,7 +344,10 @@ def run_rl(a, out: Path) -> dict:
         ck = torch.load(resume_path, map_location="cpu", weights_only=False)
         diff = sorted(k for k in recipe if ck["recipe"].get(k) != recipe[k] and k != "updates")
         if diff:
-            raise RLError(f"Refusing to resume: recipe differs from the checkpoint in {diff}")
+            old = {k: ck["recipe"].get(k) for k in ("capacity", "steps") if k in diff}
+            hint = (f" (this run was started with {old}: pass " + " ".join(f"--{k} {v}" for k, v in old.items())
+                    + "; the defaults changed to 448 slots / 112 steps on 2026-12-05)") if old else ""
+            raise RLError(f"Refusing to resume: recipe differs from the checkpoint in {diff}{hint}")
         actor.load_state_dict(ck["model"])
         opt.load_state_dict(ck["optimizer"])
         history, best = ck["history"], ck["best"]
@@ -340,6 +358,7 @@ def run_rl(a, out: Path) -> dict:
 
     tok_stage = stage_tokenizer(C.find_tokenizer_json(init) if a.tokenizer_dir is None else Path(a.tokenizer_dir) / "tokenizer.json", out)
     info = {"task": "rl", "algorithm": ALGORITHM, "recipe": recipe, "init_from": str(init), "reference_from": str(ref_dir),
+            "sft_layout": sft_layout, "base_packing": base_packing,
             "reward_version": reward_cfg.version, "manifest_id": manifest["manifest_id"], "device": device, "precision": precision,
             "parameters": actor.num_parameters(), "trainable_parameters": n_trainable or actor.num_parameters(), "torch": torch.__version__,
             "code_revision": code_revision(), "started_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
@@ -351,7 +370,7 @@ def run_rl(a, out: Path) -> dict:
     base_entry = next((h for h in history if h.get("kind") == "eval" and h["update"] == 0), None)
     if base_entry is None:
         t0 = time.time()
-        base_entry = {"kind": "eval", "update": 0, "rollout_batch": 0, "base": True, **run_eval(actor, tok, val_prompts, gen, reward_cfg, a, device, amp, a.pretrain_cache)}
+        base_entry = {"kind": "eval", "update": 0, "rollout_batch": 0, "base": True, **run_eval(actor, tok, val_prompts, gen, reward_cfg, a, device, amp, a.pretrain_cache, base_packing)}
         history.append(base_entry)
         best = {"update": 0, **{k: v for k, v in base_entry.items() if k in ("reward", "coverage", "all_constraints_rate")}, "is_base": True}
         print(f"update 0 (SFT baseline, {time.time() - t0:.0f}s) | " + " | ".join(f"{k} {v:.3f}" for k, v in base_entry.items()
@@ -391,7 +410,7 @@ def run_rl(a, out: Path) -> dict:
         del groups
         if updates_done // a.eval_every > before // a.eval_every or updates_done == a.updates:
             t3 = time.time()
-            ev = {"kind": "eval", "update": updates_done, "rollout_batch": rollout_batches, **run_eval(actor, tok, val_prompts, gen, reward_cfg, a, device, amp, a.pretrain_cache)}
+            ev = {"kind": "eval", "update": updates_done, "rollout_batch": rollout_batches, **run_eval(actor, tok, val_prompts, gen, reward_cfg, a, device, amp, a.pretrain_cache, base_packing)}
             ok = EV.select_best(ev, base_entry, tol)
             improved = ev[a.select_metric] > best[a.select_metric]
             ev["gate_passed"] = bool(ok)
@@ -431,8 +450,12 @@ def _replay_loss(actor, stream, update: int, a, cfg, device, amp):
 
     ids, protect = make_batch(stream, list(range(update * a.replay_batch, (update + 1) * a.replay_batch)), device)
     g = torch.Generator().manual_seed(hash_seed("rl-replay", a.seed, update))
+    eos_id, tail = getattr(stream, "eos_id", None), getattr(stream, "tail_weight", 1.0)
     with amp():
-        return df.diffusion_loss(actor, ids, protect, cfg.mask_id, cfg.pad_id, a.schedule, g)
+        if eos_id is None or tail == 1.0:  # packed layout: the plain diffusion loss (== ft_train.sft_loss at weight 1)
+            return df.diffusion_loss(actor, ids, protect, cfg.mask_id, cfg.pad_id, a.schedule, g)
+        from ft_train import sft_loss
+        return sft_loss(actor, ids, protect, cfg, a.schedule, g, eos_id, tail, row_weighted=True)
 
 
 def default_out(name: str = "rl_words_v1") -> Path:
@@ -453,8 +476,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--group-size", type=int, default=4, help="responses per prompt (G)")
     p.add_argument("--microbatch", type=int, default=1, help="responses per scoring/backward microbatch")
     p.add_argument("--updates-per-rollout", type=int, default=1, help="mu: optimizer updates per fresh rollout batch")
-    p.add_argument("--capacity", type=int, default=256)
-    p.add_argument("--steps", type=int, default=64, help="requested denoising steps per rollout (spread over decoding blocks)")
+    p.add_argument("--capacity", type=int, default=RO.DEFAULT_CAPACITY, help="response slots (default 448: well above real story length)")
+    p.add_argument("--steps", type=int, default=0, help="total denoising steps per rollout, spread over decoding blocks (0 = 8 per decoding block: 112 at 448 slots)")
     p.add_argument("--block-length", type=int, default=32)
     p.add_argument("--temperature", type=float, default=0.8)
     p.add_argument("--schedule", choices=("auto", "linear", "cosine"), default="auto", help="auto = the SFT checkpoint's noise schedule")

@@ -159,6 +159,58 @@ def main():
         v = d.StoryBlocks(cache, "validation", SEQ)
         ok(len(v) > 0 and v.too_long >= 1, "validation blocks, long Story dropped there too")
 
+        # stream layout (LLaDA): one shuffled stream cut every SEQ tokens, nothing protected, seeded crops
+        st_ = d.StreamBlocks(cache, "train", SEQ, seed=3)
+        n_all = len(offs) - 1
+        ok(sorted(st_.order.tolist()) == list(range(n_all)), "stream: every Story once, long ones included")
+        ok(st_.order.tolist() != list(range(n_all)), "stream: Story order is shuffled")
+        ok(len(st_) == int(lengths.sum()) // SEQ and st_.too_long == 0, "stream: block count = stream tokens // SEQ")
+        stream = np.concatenate([tokens[offs[k]:offs[k + 1]] for k in st_.order])
+        got = np.concatenate([st_.arrays(i)[0] for i in range(len(st_))])
+        ok(np.array_equal(got, stream[:len(st_) * SEQ]), "stream: blocks are consecutive slices of the stream, every token once")
+        ok(all(not st_.arrays(i)[1].any() for i in range(len(st_))), "stream: nothing is protected")
+        ok(not (got == 0).any(), "stream: no [PAD] without crops")
+        mid = sum(1 for i in range(len(st_)) if st_.arrays(i)[0][0] != 2)
+        ok(mid > 0, "stream: some blocks start mid-Story (no block edge marks a Story end)")
+        ok(any(st_.arrays(i)[2] > 1 for i in range(len(st_))), "stream: blocks hold several Stories")
+        ok(np.array_equal(d.StreamBlocks(cache, "train", SEQ, seed=3).arrays(5)[0], st_.arrays(5)[0]), "stream: deterministic")
+        ok(not np.array_equal(d.StreamBlocks(cache, "train", SEQ, seed=4).order, st_.order), "stream: seed changes the order")
+        crop = d.StreamBlocks(cache, "train", SEQ, seed=3, crop_prob=0.5)
+        ok(np.array_equal(crop.order, st_.order), "crops do not change the stream")
+        cut = [i for i in range(len(crop)) if crop.lengths[i] < SEQ]
+        ok(0 < len(cut) < len(crop), "crop_prob 0.5: some blocks cropped, not all")
+        for i in cut:
+            ids_c, pr_c, _ = crop.arrays(i)
+            k = int(crop.lengths[i])
+            ok(1 <= k < SEQ and np.array_equal(ids_c[:k], st_.arrays(i)[0][:k]) and (ids_c[k:] == 0).all() and not pr_c.any(),
+               f"cropped block {i}: real prefix then [PAD], nothing protected")
+        many = d.StreamBlocks(cache, "train", 16, seed=0, crop_prob=d.DEFAULT_CROP_PROB)
+        share = float((many.lengths < 16).mean())
+        ok(0.0 < share < 0.05, f"default crop rate about 1% ({share:.3%})")
+        ok(d.StreamBlocks(cache, "train", SEQ, crop_prob=1.0).stats()["cropped_blocks"] >= len(st_) * 0.9, "crop_prob 1 crops (almost) all")
+        sl = d.StreamBlocks(cache, "train", SEQ, sample_stories=50, seed=0)
+        ok(len(sl.order) == 50, "stream train-eval slice: 50 Stories")
+        ok(sl.eligible.tolist() == sorted(random.Random(0).sample(range(n_all), 50)), "stream slice = seeded sample")
+        sv = d.StreamBlocks(cache, "validation", SEQ)
+        ok(len(sv) > 0 and sv.stats()["protected_share"] == 0.0 and sv.stats()["fill"] == 1.0, "stream validation stats")
+        item_s = st_[0]
+        ok(item_s["input_ids"].shape == (SEQ,) and item_s["protect"].dtype == torch.bool and not item_s["protect"].any(), "stream torch item")
+        ok(isinstance(d.make_blocks("story", cache, "train", SEQ), d.StoryBlocks)
+           and isinstance(d.make_blocks("stream", cache, "train", SEQ), d.StreamBlocks), "make_blocks by name")
+        try:
+            d.make_blocks("nope", cache, "train", SEQ)
+            bad_name = False
+        except ValueError:
+            bad_name = True
+        ok(bad_name, "unknown packing raises")
+        try:
+            d.StreamBlocks(cache, "train", SEQ, crop_prob=1.5)
+            bad_crop = False
+        except ValueError:
+            bad_crop = True
+        ok(bad_crop, "crop_prob outside [0, 1] raises")
+        ok(d.DEFAULT_PACKING == "stream", "new runs default to the stream layout")
+
         # inspect + CLI
         text = d.inspect_block(blocks, tok, 0)
         ok("[[" in text and "<|user|>" in text and "Stories" in text.splitlines()[0], "inspect_block output")

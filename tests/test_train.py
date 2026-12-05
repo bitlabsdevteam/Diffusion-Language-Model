@@ -177,6 +177,44 @@ def main():
         run(d / "fresh", steps=4, eval_every=4, resume=True)  # --resume with nothing to resume just starts
         ok((d / "fresh" / "final" / "model.pt").exists(), "--resume without resume.pt starts from scratch")
 
+        # block layout in the recipe; runs made before --packing existed are "story" runs
+        ok(tr.build_parser().parse_args([]).packing == "stream" and tr.build_parser().parse_args([]).crop_prob == 0.01,
+           "new runs default to the stream layout with 1% crops")
+        rec = json.loads((d / "full" / "final" / "run_info.json").read_text())["recipe"]
+        ok(rec["packing"] == "stream" and rec["crop_prob"] == 0.01 and rec["init_from"] is None, "run_info records packing, crop and init")
+        legacy = {k: v for k, v in rec.items() if k not in ("packing", "crop_prob", "init_from")}
+        ok(tr.recipe_diff(legacy, {**rec, "packing": "story", "crop_prob": 0.0}) == set(), "a legacy recipe reads as packing=story, no crop, no init")
+        ok(tr.recipe_diff(legacy, rec) == {"packing", "crop_prob"}, "a legacy run differs from a stream run in packing and crop")
+        ck_path = d / "part" / "resume.pt"
+        ck = torch.load(ck_path, weights_only=False)
+        ck["recipe"] = {k: v for k, v in ck["recipe"].items() if k not in ("packing", "crop_prob", "init_from")}
+        torch.save(ck, ck_path)
+        try:
+            run(d / "part", steps=8, eval_every=4, resume=True)
+            hinted = False
+        except SystemExit as e:
+            hinted = "packing" in str(e) and "--packing story" in str(e)
+        ok(hinted, "resuming a legacy run with the stream default is refused with a --packing story hint")
+        old = run(d / "part", steps=8, eval_every=4, resume=True, packing="story", crop_prob=0.0)
+        ok(old["final"], "a legacy run resumes with --packing story --crop-prob 0")
+
+        # --init-from: weights copied, fresh optimizer from step 0, recorded in the recipe
+        src = d / "full" / "final"
+        warm = run(d / "warm", steps=4, eval_every=4, init_from=str(src), lr=0.0, warmup=1)
+        ok(all(torch.equal(p, q) for p, q in zip(full["model"].state_dict().values(), warm["model"].state_dict().values())),
+           "--init-from with lr 0 keeps the source weights exactly")
+        ok(json.loads((d / "warm" / "final" / "run_info.json").read_text())["recipe"]["init_from"] == str(src), "init_from is recorded")
+        first_eval = next(h for h in warm["history"] if "val" in h)
+        ok(abs(first_eval["val"] - full["full_val"]) < 1.0, "an initialized run starts near the source's loss, not from scratch")
+        bad_cfg = d / "badcfg"
+        DiffusionTransformerLM(DLMConfig.from_dict({**cfg().to_dict(), "d_model": 32, "d_ff": 64})).save_pretrained(bad_cfg)
+        try:
+            run(d / "warm2", steps=2, init_from=str(bad_cfg))
+            refused_cfg = False
+        except SystemExit as e:
+            refused_cfg = "config differs" in str(e)
+        ok(refused_cfg, "--init-from refuses a checkpoint with a different architecture")
+
     # best/ checkpoint (no early stopping: the run always reaches --steps)
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)

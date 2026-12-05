@@ -26,10 +26,24 @@ from rl_rewards import RewardConfig, score_story
 STOP_NAMES = ("<|end|>", "[EOS]")
 
 
+# Response capacity: well above the real story length (p90 about 333 tokens) and close to the whole window, so a story never
+# has to end at the canvas edge (a capacity that cuts real stories, plus the unfinished penalty, rewards "end before the last
+# [MASK]" and re-teaches the window-length habit the stream / row layouts removed). 448 = 14 decoding blocks of 32 and leaves
+# 64 slots of a 512 window for the prompt. Until 2026-12-05 the default was 256 slots / 64 steps (8 steps per block).
+DEFAULT_CAPACITY = 448
+STEPS_PER_BLOCK = 8              # held constant across capacities: 64 steps at 256 slots == 112 at 448 (4 tokens per step)
+DEFAULT_STEPS = STEPS_PER_BLOCK * -(-DEFAULT_CAPACITY // 32)
+
+
+def steps_for(capacity: int, block_length: int = 32, steps_per_block: int = STEPS_PER_BLOCK) -> int:
+    """Total sampler steps that keep `steps_per_block` per decoding block (plan_blocks spreads the total over the blocks)."""
+    return steps_per_block * -(-capacity // max(1, block_length))
+
+
 @dataclass(frozen=True)
 class GenConfig:
-    capacity: int = 256          # response slots (max_new_tokens)
-    steps: int | None = 64       # requested total denoising steps (None = one token per step); spread over decoding blocks, rounded
+    capacity: int = DEFAULT_CAPACITY      # response slots (max_new_tokens)
+    steps: int | None = DEFAULT_STEPS     # requested total denoising steps (None = one token per step); spread over decoding blocks, rounded
     block_length: int = 32
     temperature: float = 0.8
     schedule: str = "linear"     # the noise schedule the SFT checkpoint was trained with (use ft_sample.infer_schedule)

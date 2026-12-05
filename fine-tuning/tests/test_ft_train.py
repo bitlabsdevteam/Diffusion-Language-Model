@@ -91,6 +91,25 @@ with tempfile.TemporaryDirectory() as d:
     except SystemExit as e:
         check("Refusing to resume" in str(e), "changed recipe refuses to resume")
 
+    check(info["recipe"]["layout"] == "row" and info["recipe"]["eos_tail_weight"] == 0.1, "default recipe: row layout, tail weight 0.1")
+
+    # ---- the old packed layout still runs; a run saved before --layout existed resumes only as a packed run
+    resp, _ = run(common + ["--steps", "60", "--stop-at", "30", "--layout", "packed", "--eos-tail-weight", "1",
+                            "--out", str(d / "legacy")], d)
+    ck = torch.load(d / "legacy" / "resume.pt", weights_only=False)
+    check(ck["recipe"]["layout"] == "packed", "packed layout recorded in the recipe")
+    for k in ("layout", "eos_tail_weight"):
+        ck["recipe"].pop(k)
+    torch.save(ck, d / "legacy" / "resume.pt")
+    try:
+        run(common + ["--steps", "60", "--resume", "--out", str(d / "legacy")], d)
+        check(False, "a legacy run must refuse to resume under the row layout")
+    except SystemExit as e:
+        check("--layout packed --eos-tail-weight 1" in str(e), f"legacy resume refusal names the fix ({e})")
+    resl2, logl2 = run(common + ["--steps", "60", "--resume", "--layout", "packed", "--eos-tail-weight", "1",
+                                 "--out", str(d / "legacy")], d)
+    check("resumed from step 30" in logl2 and resl2["final"], "legacy run resumes with --layout packed --eos-tail-weight 1")
+
     # ---- step-0 gate: a base model near the unigram baseline must abort (needs the real pre-training cache; skipped without it)
     pre = _path.DLM_ROOT / "data" / "tokens"
     if (pre / "tokens_manifest.json").is_file():
@@ -117,6 +136,41 @@ with tempfile.TemporaryDirectory() as d:
     check(torch.equal(ml.blocks[0].norm1.weight, p0.blocks[0].norm1.weight), "norm gains frozen under LoRA")
     el = [x for x in resl["history"] if "val" in x and not x.get("base")]
     check(el[-1]["val"] < base_e["val"], "LoRA also reduces the validation bound")
+
+# ---- SFT loss: equals dlm.diffusion.diffusion_loss when nothing is down-weighted
+from dlm import diffusion as df  # noqa: E402
+torch.manual_seed(5)
+mcfg = DLMConfig.from_preset("tiny", vocab_size=300, seq_len=48, pad_id=0, mask_id=4)
+mm = DiffusionTransformerLM(mcfg)
+EOS_T = 3
+ids = torch.randint(9, 300, (6, 48))
+ids[:, 0] = 2
+ids[:, 30] = EOS_T
+ids[:, 31:] = 0
+prot = torch.zeros_like(ids, dtype=torch.bool)
+prot[:, :5] = True
+l_ref = df.diffusion_loss(mm, ids, prot, mcfg.mask_id, mcfg.pad_id, "linear", torch.Generator().manual_seed(9))
+l_sft = T.sft_loss(mm, ids, prot, mcfg, "linear", torch.Generator().manual_seed(9), EOS_T, 0.1)
+check(torch.allclose(l_ref, l_sft, atol=1e-6), f"one [EOS] per row: sft_loss == diffusion_loss ({l_ref:.5f} vs {l_sft:.5f})")
+ids_t = ids.clone()
+ids_t[:, 31:40] = EOS_T  # nine extra [EOS] after the story
+l_w1 = T.sft_loss(mm, ids_t, prot, mcfg, "linear", torch.Generator().manual_seed(9), EOS_T, 1.0)
+l_ref_t = df.diffusion_loss(mm, ids_t, prot, mcfg.mask_id, mcfg.pad_id, "linear", torch.Generator().manual_seed(9))
+check(torch.allclose(l_ref_t, l_w1, atol=1e-6), "tail weight 1: sft_loss == diffusion_loss")
+l_w0 = T.sft_loss(mm, ids_t, prot, mcfg, "linear", torch.Generator().manual_seed(9), EOS_T, 0.0)
+t9 = torch.full((6,), 0.9)
+n0, d0 = T.sft_loss_sums(mm, ids_t, prot, mcfg, t9, "linear", torch.Generator().manual_seed(1), EOS_T, 0.0)
+n1, d1 = T.sft_loss_sums(mm, ids, prot, mcfg, t9, "linear", torch.Generator().manual_seed(1), EOS_T, 0.0)
+check(not torch.allclose(l_w0, l_w1) and torch.equal(d0, d1), "tail weight 0: the extra [EOS] leave the denominator")
+ids_v = ids_t.clone()
+ids_v[3:, 20] = EOS_T  # rows 3..5 end earlier (n = 21) -> a different row weight Q(n)
+l_rw = T.sft_loss(mm, ids_v, prot, mcfg, "linear", torch.Generator().manual_seed(9), EOS_T, 0.1, row_weighted=True)
+g9 = torch.Generator().manual_seed(9)
+tt = df.sample_t(6, g9, stratified=True)
+nn_, dd_ = T.sft_loss_sums(mm, ids_v, prot, mcfg, tt, "linear", g9, EOS_T, 0.1)
+wq = D.row_weights(ids_v, EOS_T)
+check(torch.allclose(l_rw, ((nn_ / dd_.clamp_min(1)) * wq).sum() / wq.sum(), atol=1e-6) and wq[0] != wq[5],
+      "row_weighted: loss = Q(n)-weighted mean of the per-row losses")
 
 # ---- LoRA unit checks
 torch.manual_seed(3)

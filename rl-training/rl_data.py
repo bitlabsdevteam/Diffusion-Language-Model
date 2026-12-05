@@ -112,7 +112,7 @@ def split_of_valid_record(source_record_id: str, seed: int) -> str:
 
 
 def build_manifest(out_dir, tokenizer_json, raw_train, raw_valid, n_train: int = 2000, n_val: int = 200, n_test: int = 500,
-                   conditions=("words",), seed: int = 0, scan_train: int = 100_000, capacity: int = 256, seq_len: int = 512) -> dict:
+                   conditions=("words",), seed: int = 0, scan_train: int = 100_000, capacity: int = 448, seq_len: int = 512) -> dict:
     """Write rl_train/rl_val/rl_test .jsonl + manifest.json into `out_dir`. Returns the manifest dict."""
     from tokenizers import Tokenizer
 

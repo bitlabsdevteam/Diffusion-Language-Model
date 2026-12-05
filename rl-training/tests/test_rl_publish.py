@@ -112,6 +112,10 @@ with tempfile.TemporaryDirectory() as d:
 
     # ---- the card
     card_text = (out0 / "README.md").read_text()
+    check("**Known flaw:**" in card_text, "an RL run without recorded layouts states the length-leak flaw on its card")
+    import rl_publish as RP
+    fixed = RP.render_rl_card("u/r", "apache-2.0", None, {"recipe": {}, "sft_layout": "row", "base_packing": "stream"}, 1_000_000, "final", None, None)
+    check("Known flaw" not in fixed and "row layout" in fixed, "a stream-base, row-SFT RL run is described as fixed")
     card = ModelCard.load(out0 / "README.md")
     check(card.data.license == "apache-2.0" and card.data.pipeline_tag == "text-generation" and card.data.library_name == "dlm", "card metadata: license, pipeline, library")
     check(card.data.base_model == "me/dlm-sft" and "reinforcement-learning" in card.data.tags and "grpo" in card.data.tags, "card names the SFT base model and RL tags")

@@ -14,6 +14,18 @@ Pipeline (decisions grilled 2026-11-21, see PRD.md Phase 2):
      [PAD] positions are not protected here; the Phase 4 corruption never masks [PAD].
      No random-length crops.
 
+  FLAW of the StoryBlocks layout (found 2026-12-05): every Story end is visible from the layout, because the next
+  Story's protected [BOS]+header follows it or the hidden [PAD] starts right after it. The model therefore learns to
+  put the end token at that edge instead of deciding when a Story is finished, and at generation time it ends every
+  Story at the end of its window (97 / 197 / 397 tokens for windows of 100 / 200 / 400; real median 198).
+
+  StreamBlocks (packing "stream", the default for new runs since 2026-12-05) is LLaDA's pre-training layout instead
+  (arXiv 2502.09992, Sec. 2.2 and App. B.1/B.4): the Stories, shuffled with a seed, form one token stream that is cut
+  every seq_len tokens, so Stories cross block edges and a block holds no [PAD]; NOTHING is protected ([BOS], header,
+  <|end|> and [EOS] are ordinary maskable tokens); a fraction `crop_prob` of blocks (1% in LLaDA) is cut to a random
+  length in [1, seq_len] (the rest [PAD]) so the model also sees short sequences. Story ends are then no longer marked
+  by the layout and the model has to decide them from the text. StoryBlocks stays for reproducing the published model.
+
 Block item: {"input_ids": LongTensor[seq_len], "protect": BoolTensor[seq_len]}.
 Validation uses the dataset's own validation Split; a fixed seeded 5,000-Story slice of train ("train-eval",
 `sample_stories=5000`) gives the train-side loss for the train/validation gap.
@@ -45,6 +57,9 @@ CACHE_MANIFEST = "tokens_manifest.json"
 SPLITS = ("train", "validation")
 CHUNK = 20_000
 HEADER = f"<|user|>\n{PRETRAIN_INSTRUCTION}\n<|assistant|>\n"
+PACKINGS = ("story", "stream")
+DEFAULT_PACKING = "stream"
+DEFAULT_CROP_PROB = 0.01  # LLaDA: 1% of pre-training sequences get a random length
 
 
 class Phase2Error(RuntimeError):
@@ -252,6 +267,105 @@ class StoryBlocks:
         }
 
 
+class StreamBlocks:
+    """LLaDA-style blocks (packing "stream"); same interface as StoryBlocks (`len`, `arrays`, `[i]`, `stats`).
+
+    The Stories (all of them, or a seeded `sample_stories` subset) are put in a seeded random order and read as one
+    token stream; block i is stream tokens [i * seq_len, (i + 1) * seq_len). The last partial block is dropped. Nothing
+    is protected. A seeded `crop_prob` share of blocks is cut to a random length in [1, seq_len] and [PAD]-filled
+    after it (hidden from attention and never masked). The block at index i is a pure function of (cache, seed, i),
+    so resume needs no data-loader state. Use crop_prob=0 for evaluation sets (deterministic, full blocks)."""
+
+    def __init__(self, cache_dir, split: str, seq_len: int = DEFAULT_SEQ_LEN, sample_stories: int | None = None,
+                 seed: int = 0, crop_prob: float = 0.0):
+        import numpy as np
+
+        if not 0.0 <= crop_prob <= 1.0:
+            raise ValueError(f"crop_prob must be in [0, 1], got {crop_prob}")
+        cache_dir = Path(cache_dir)
+        m = json.loads((cache_dir / CACHE_MANIFEST).read_text())
+        self.seq_len, self.split, self.seed, self.crop_prob = seq_len, split, seed, crop_prob
+        self.pad_id = m["special_ids"]["[PAD]"]
+        self.protected_per_story = m["protected_per_story"]  # only for helpers that read real Stories; nothing is protected
+        self.tokens = np.load(cache_dir / f"{split}_tokens.npy", mmap_mode="r")
+        self.offsets = np.load(cache_dir / f"{split}_offsets.npy")
+        lengths = np.diff(self.offsets)
+        n = len(lengths)
+        chosen = (np.array(sorted(random.Random(seed).sample(range(n), sample_stories)), dtype=np.int64)
+                  if sample_stories is not None and sample_stories < n else np.arange(n, dtype=np.int64))
+        self.eligible = chosen  # sorted Story indices (StoryBlocks-compatible name)
+        self.too_long = 0  # no Story is dropped: long ones cross block edges
+        self.order = np.random.default_rng(seed).permutation(chosen)  # stream order
+        self.cum = np.zeros(len(self.order) + 1, dtype=np.int64)
+        np.cumsum(lengths[self.order], out=self.cum[1:])
+        self.total = int(self.cum[-1])
+        self.n_blocks = self.total // seq_len
+        rng = np.random.default_rng([seed, 2026, 12, 5])
+        cropped = rng.random(self.n_blocks) < crop_prob
+        lens = rng.integers(1, seq_len + 1, self.n_blocks)
+        self.lengths = np.where(cropped, lens, seq_len).astype(np.int64)  # visible tokens per block
+
+    def __len__(self) -> int:
+        return self.n_blocks
+
+    def arrays(self, index: int):
+        """(input_ids int64[L], protect bool[L] (all False), n_stories touched) for block `index` (numpy, no torch)."""
+        import numpy as np
+
+        L = self.seq_len
+        a, b = index * L, index * L + L
+        j0 = j = int(np.searchsorted(self.cum, a, side="right")) - 1  # the Story holding stream position a
+        ids = np.empty(L, dtype=np.int64)
+        pos = a
+        while pos < b:
+            k = int(self.order[j])
+            start = int(self.offsets[k]) + pos - int(self.cum[j])
+            take = min(int(self.cum[j + 1]), b) - pos
+            ids[pos - a:pos - a + take] = self.tokens[start:start + take]
+            pos += take
+            j += 1
+        keep = int(self.lengths[index])
+        if keep < L:
+            ids[keep:] = self.pad_id
+        return ids, np.zeros(L, dtype=bool), j - j0
+
+    def __getitem__(self, index: int):
+        import torch
+
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        ids, protect, _ = self.arrays(index)
+        return {"input_ids": torch.from_numpy(ids), "protect": torch.from_numpy(protect)}
+
+    def stats(self) -> dict:
+        n = len(self)
+        visible = int(self.lengths.sum()) if n else 0
+        return {
+            "split": self.split,
+            "seq_len": self.seq_len,
+            "stories_kept": len(self.eligible),
+            "dropped_too_long": 0,
+            "blocks": n,
+            "fill": round(visible / (n * self.seq_len), 4) if n else 0.0,
+            "stories_per_block": round(len(self.eligible) / n, 2) if n else 0.0,
+            "protected_share": 0.0,
+            "cropped_blocks": int((self.lengths < self.seq_len).sum()),
+            "tail_tokens_dropped": self.total - n * self.seq_len,
+        }
+
+
+def make_blocks(packing: str, cache_dir, split: str, seq_len: int = DEFAULT_SEQ_LEN, sample_stories: int | None = None,
+                seed: int = 0, crop_prob: float = 0.0):
+    """StoryBlocks or StreamBlocks by name (crop_prob applies to "stream" only)."""
+    if packing == "story":
+        return StoryBlocks(cache_dir, split, seq_len, sample_stories=sample_stories, seed=seed)
+    if packing == "stream":
+        return StreamBlocks(cache_dir, split, seq_len, sample_stories=sample_stories, seed=seed, crop_prob=crop_prob)
+    raise ValueError(f"packing must be one of {PACKINGS}, got {packing!r}")
+
+
 def build_sft_example(tokenizer, prompt: str, response: str, seq_len: int):
     """Phase 8 helper: prompt tokens protected, response padded with [EOS] (LLaDA SFT)."""
     not_built("Phase 8 (fine-tuning)", "which instruction dataset to use")
@@ -303,12 +417,14 @@ def main(argv: list[str] | None = None) -> int:
             "train": StoryBlocks(out, "train", args.seq_len),
             "validation": StoryBlocks(out, "validation", args.seq_len),
             "train-eval": StoryBlocks(out, "train", args.seq_len, sample_stories=TRAIN_EVAL_STORIES, seed=0),
+            "train (stream)": StreamBlocks(out, "train", args.seq_len, crop_prob=DEFAULT_CROP_PROB),
+            "valid (stream)": StreamBlocks(out, "validation", args.seq_len),
         }
-        print(f"\nBlocks at seq_len={args.seq_len}:")
+        print(f"\nBlocks at seq_len={args.seq_len} (story = whole Stories + [PAD], stream = LLaDA layout):")
         for name, ds in sets.items():
             s = ds.stats()
             dropped = "n/a (slice)" if name == "train-eval" else f"{s['dropped_too_long']:,} too long dropped"
-            print(f"  {name:<10} {s['blocks']:>9,} blocks | {s['stories_kept']:>9,} Stories kept, "
+            print(f"  {name:<14} {s['blocks']:>9,} blocks | {s['stories_kept']:>9,} Stories kept, "
                   f"{dropped} | fill {s['fill']:.1%} | "
                   f"{s['stories_per_block']} Stories/block | protected {s['protected_share']:.1%}")
         if args.inspect:

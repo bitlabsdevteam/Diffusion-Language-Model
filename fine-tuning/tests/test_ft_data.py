@@ -183,7 +183,18 @@ with tempfile.TemporaryDirectory() as d:
     check(len(vs) > 0 and np.array_equal(vs.ids, vs2.ids), "PackedSet is deterministic")
     check(vs.examples == 300 and int(vs.counts.sum()) + vs.dropped == 300, "PackedSet keeps every example")
     sts = vs.stats()
-    check(0.2 < sts["protected_share"] < 0.7 and 0.3 < sts["fill"] <= 1.0, f"PackedSet stats {sts}")
+    check(sts["blocks"] == sts["examples"] == 300 and 0.05 < sts["protected_share"] < 0.5 and 0.3 < sts["fill"] <= 1.0,
+          f"PackedSet (row layout) = one example per block {sts}")
+    vp = D.PackedSet(cache, tok, seq_len=256, seed=0, layout="packed")
+    stp = vp.stats()
+    check(stp["blocks"] < 300 and stp["examples"] == 300 and 0.2 < stp["protected_share"] < 0.7 and stp["fill"] > sts["fill"],
+          f"PackedSet (packed layout) packs several examples per block {stp}")
+    sr = D.SftStream(cache, tok, seq_len=256, seed=0)
+    ends = []
+    for g in range(min(len(sr), 200)):
+        row, prot, n = sr.arrays(g)
+        ends.append(int((row != PAD).sum()))
+    check(n == 1 and len(set(ends)) > 20, f"SftStream (row layout): visible ends vary ({len(set(ends))} distinct)")
     # dlm.train.evaluate works on a PackedSet (same interface as StoryBlocks)
     from dlm.model import DLMConfig, DiffusionTransformerLM
     from dlm.train import evaluate, evenly, make_amp
@@ -193,5 +204,68 @@ with tempfile.TemporaryDirectory() as d:
     v1 = evaluate(model, vs, evenly(len(vs), 8), cfg, "cpu", amp)
     v2 = evaluate(model, vs, evenly(len(vs), 8), cfg, "cpu", amp)
     check(np.isfinite(v1) and v1 == v2, f"dlm.train.evaluate on PackedSet is finite and deterministic ({v1:.3f})")
+
+
+# -- row layout (default): one example per row, visible end uniform in [n, seq_len], extra [EOS] then [PAD]
+check(D.DEFAULT_LAYOUT == "row" and D.LAYOUTS == ("row", "packed"), "row layout is the default")
+exs = [(D.encode_prompt(tok, D.PLAIN_INSTRUCTION), np.array(D.encode_response(tok, STORY), dtype=np.uint16))
+       for _ in range(400)]
+n_one = 1 + len(exs[0][0]) + len(exs[0][1]) + 1
+rr = random.Random(7)
+rids, rpr, rcnt, rdrop = D.pack_rows(exs, 128, sp, rr)
+check(rids.shape == (400, 128) and rdrop == 0 and int(rcnt.sum()) == 400, f"pack_rows: one row per example {rids.shape}")
+ok_rows = True
+vis = []
+for r in range(len(rids)):
+    row, pr = rids[r], rpr[r]
+    v = int((row != PAD).sum())
+    vis.append(v)
+    ok_rows &= row[0] == BOS and int(pr.sum()) == 1 + len(exs[0][0]) and bool(pr[:1 + len(exs[0][0])].all())
+    ok_rows &= row[n_one - 1] == EOS and bool((row[n_one - 1:v] == EOS).all()) and bool((row[v:] == PAD).all())
+    ok_rows &= list(row[1 + len(exs[0][0]):n_one - 1]) == list(exs[0][1])
+check(bool(ok_rows), "row = [BOS] prompt response [EOS]..[EOS] [PAD]..; protect = [BOS] + prompt")
+vis = np.array(vis)
+check(vis.min() >= n_one and vis.max() <= 128, f"visible end in [n, seq_len] ({vis.min()}..{vis.max()}, n={n_one})")
+span = 128 - n_one + 1
+Q = D.row_mass_at_least(n_one, 128)
+p_full = (D.ROW_FULL_PROB + (1 - D.ROW_FULL_PROB) / 128) / Q  # q(v = seq_len) / Q(n)
+check(abs((vis == 128).mean() - p_full) < 0.08, f"P(v = seq_len | n) = q(seq_len)/Q(n) ({(vis == 128).mean():.2f} vs {p_full:.2f})")
+part = vis[vis < 128]
+check(len(set(part.tolist())) > span // 2 and abs(part.mean() - (n_one + 127) / 2) < 0.12 * span,
+      f"the rest of the visible ends is uniform on [n, seq_len) (mean {part.mean():.1f})")
+check(0.5 <= D.row_mass_at_least(128, 128) <= D.row_mass_at_least(1, 128) == 1.0, "Q(n) in [0.5, 1], Q(1) = 1")
+rw = D.row_weights(torch.from_numpy(rids.astype(np.int64)), EOS)
+check(torch.allclose(rw, torch.full((len(rids),), float(Q))), "row_weights = Q(n) from the row's first [EOS]")
+check(float(D.row_weights(torch.tensor([[BOS, 9, 9, PAD]]), EOS)[0]) == 1.0, "a row without [EOS] has weight 1")
+# the weighted draw makes the story length independent of the visible length: p(n | v) == p(n | n <= v)
+rq = random.Random(3)
+ns_ = np.array([rq.choice((20, 60, 100)) for _ in range(60000)])
+vs_ = np.array([D.row_visible(int(n), 128, rq) for n in ns_])
+ws_ = D.row_mass_at_least(ns_, 128)
+for lo, hi in ((100, 127), (128, 128)):
+    sel = (vs_ >= lo) & (vs_ <= hi)
+    shares = [float(ws_[sel & (ns_ == n)].sum() / ws_[sel].sum()) for n in (20, 60, 100)]
+    check(all(abs(s - 1 / 3) < 0.03 for s in shares), f"weighted p(n | v in [{lo},{hi}]) is the data mix (1/3 each): {shares}")
+sel = vs_ == 128
+raw = [float((sel & (ns_ == n)).sum() / sel.sum()) for n in (20, 60, 100)]
+check(raw[2] > raw[0] + 0.02, f"without the weights long stories are over-represented at a full window: {raw}")
+r2 = D.pack_rows(exs, 128, sp, random.Random(7))[0]
+check(np.array_equal(rids, r2), "pack_rows deterministic for a fixed rng")
+_, _, _, d_long = D.pack_rows(exs[:3], n_one - 1, sp, random.Random(0))
+check(d_long == 3, "an example longer than the row is dropped")
+pk = D.layout_pack("packed", exs[:10], 256, sp, random.Random(0))
+check(np.array_equal(pk[0], D.pack(exs[:10], 256, sp)[0]), "layout_pack('packed') == pack")
+try:
+    D.layout_pack("bogus", exs[:1], 256, sp, random.Random(0))
+    check(False, "unknown layout must raise")
+except ValueError:
+    check(True)
+# tail_eos_mask: every [EOS] after the first one in a row
+tm = D.tail_eos_mask(torch.from_numpy(rids.astype(np.int64)), EOS)
+exp = torch.zeros_like(tm)
+for r in range(len(rids)):
+    exp[r, n_one:int(vis[r])] = True
+check(torch.equal(tm, exp), "tail_eos_mask marks exactly the extra [EOS] (own [EOS] stays a full target)")
+check(not bool(D.tail_eos_mask(torch.tensor([[BOS, 9, EOS, PAD]]), EOS).any()), "no tail when the row ends at its [EOS]")
 
 exit_with("test_ft_data")

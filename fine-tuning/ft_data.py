@@ -8,10 +8,21 @@ Layout of one example, identical to the pre-training Story layout (dlm/data.py) 
   * Instruction = "Write a short story." plus a random SUBSET (1 to 4) of the record's fields (Words / Features /
     Summary / Random sentence) in RANDOM order, re-drawn every epoch (TinyStories paper recipe). `plain_prob` of the
     examples (default 15%) get the plain pre-training prompt so unconditional generation does not drift.
-  * Padding: whole examples are packed into 512-token blocks like pre-training (greedy, no example split across
-    blocks); the rest of a block is [PAD], which is excluded from the loss and from attention keys. We deliberately do
-    NOT pad with [EOS] (LLaDA's recipe): that makes [EOS] the dominant target and causes early termination ("EOS
-    overflow", Rainbow Padding / BackPlay). See README.md.
+  * Layout "row" (default since 2026-12-05): ONE example per row. The row's visible length v is drawn from a fixed
+    proposal q (ROW_FULL_PROB at v = seq_len, the rest uniform on [1, seq_len]) truncated to [n, seq_len] (n = the
+    example's own length), and the row gets the loss weight Q(n) = q(v >= n) (`row_weights`, applied by ft_train). Then
+    p(n, v) is proportional to p(n) q(v) on n <= v, so for any visible length V the model sees exactly the real story
+    lengths cut at V: p(n | V) = p(n | n <= V). (A plain uniform draw on [n, seq_len] would give p(n | V) proportional
+    to p(n) / (seq_len - n + 1), which favours stories that end near a large window: simulated on the real validation
+    lengths, its p90 at a 480-slot window is 428 tokens instead of 280.) The gap between the example's final [EOS] and that visible end is
+    filled with extra [EOS] tokens, which are MASKABLE targets (the model learns to fill the space after a finished
+    story with [EOS], LLaDA's SFT recipe); [PAD] after the visible end stays hidden. Because the visible end is random
+    and never tied to the response length, the layout no longer tells the model where the story ends. ft_train gives the
+    extra [EOS] a low loss weight (--eos-tail-weight, default 0.1) so they do not dominate the loss ("EOS overflow":
+    Rainbow Padding / BackPlay / LLaDA App. B.4).
+  * Layout "packed" (the original one, kept to reproduce the published SFT model): whole examples packed into 512-token
+    blocks, the rest [PAD]. FLAW: every example's end is visible (the next example's protected prompt or the hidden
+    [PAD] follows it), so the model ends each story at the end of whatever window it is given.
   * Determinism: the block at global index g is a pure function of (seed, g), so a resumed run sees exactly the data
     an uninterrupted run would have seen (same property as dlm.train.batch_indices).
 
@@ -42,6 +53,9 @@ CACHE_FORMAT_VERSION = 1
 CHUNK_EXAMPLES = 4096  # packing granularity of the training stream (blocks never span chunks)
 DEFAULT_PLAIN_PROB = 0.15
 DEFAULT_SEQ_LEN = 512
+LAYOUTS = ("row", "packed")
+DEFAULT_LAYOUT = "row"
+ROW_FULL_PROB = 0.5  # row layout: proposal mass at v = seq_len (keeps the row weights Q(n) in [0.5, 1], low variance)
 
 
 def chat_prompt(instruction: str) -> str:
@@ -269,6 +283,73 @@ def pack(examples: list[tuple[list[int], np.ndarray]], seq_len: int, sp: dict):
     return np.stack(blocks_ids), np.stack(blocks_pr), np.asarray(counts, dtype=np.int64), dropped
 
 
+def pack_rows(examples: list[tuple[list[int], np.ndarray]], seq_len: int, sp: dict, rng: random.Random):
+    """One (prompt_ids, response_ids) example per row: [BOS] prompt response [EOS], then [EOS] up to a visible length
+    drawn by `row_visible` (proposal q truncated to [n, seq_len]) with `rng`, then [PAD]; ft_train weights the row by Q(n). Same return shape as `pack` (n_examples is 1 per row).
+    Protected = [BOS] + prompt. The extra [EOS] are maskable (ft_train down-weights them in the loss)."""
+    rows_ids: list[np.ndarray] = []
+    rows_pr: list[np.ndarray] = []
+    dropped = 0
+    for prompt_ids, resp in examples:
+        n = 1 + len(prompt_ids) + len(resp) + 1
+        if n > seq_len:
+            dropped += 1
+            continue
+        visible = row_visible(n, seq_len, rng)
+        ids = np.full(seq_len, sp["[PAD]"], dtype=np.uint16)
+        pr = np.zeros(seq_len, dtype=bool)
+        ids[0] = sp["[BOS]"]
+        ids[1:1 + len(prompt_ids)] = prompt_ids
+        ids[1 + len(prompt_ids):n - 1] = resp
+        ids[n - 1:visible] = sp["[EOS]"]
+        pr[:1 + len(prompt_ids)] = True
+        rows_ids.append(ids)
+        rows_pr.append(pr)
+    if not rows_ids:
+        return (np.empty((0, seq_len), np.uint16), np.empty((0, seq_len), bool), np.empty(0, np.int64), dropped)
+    return np.stack(rows_ids), np.stack(rows_pr), np.ones(len(rows_ids), dtype=np.int64), dropped
+
+
+def row_mass_at_least(n, seq_len: int, full_prob: float = ROW_FULL_PROB):
+    """Q(n) = q(v >= n) of the row proposal q (full_prob at v = seq_len, the rest uniform on [1, seq_len]); n may be an
+    int or a tensor/array of ints in [1, seq_len]."""
+    return full_prob + (1.0 - full_prob) * (seq_len - n + 1) / seq_len
+
+
+def row_visible(n: int, seq_len: int, rng: random.Random, full_prob: float = ROW_FULL_PROB) -> int:
+    """A visible length v ~ q truncated to [n, seq_len]: P(v | n) = q(v) / Q(n)."""
+    if rng.random() * row_mass_at_least(n, seq_len, full_prob) < full_prob:
+        return seq_len
+    return rng.randint(n, seq_len)
+
+
+def row_weights(ids, eos_id: int, full_prob: float = ROW_FULL_PROB):
+    """[B] float (torch): the row-layout loss weight Q(n) of each row, n = 1 + position of its first [EOS] (the example's
+    own end); rows without an [EOS] get weight 1. Weighting rows by Q(n) cancels the 1/Q(n) of the visible-length draw."""
+    import torch
+    is_eos = ids.eq(eos_id)
+    has = is_eos.any(dim=-1)
+    n = is_eos.float().argmax(dim=-1) + 1
+    w = row_mass_at_least(n.float(), ids.shape[-1], full_prob)
+    return torch.where(has, w, torch.ones_like(w))
+
+
+def layout_pack(layout: str, examples, seq_len: int, sp: dict, rng: random.Random):
+    if layout == "row":
+        return pack_rows(examples, seq_len, sp, rng)
+    if layout == "packed":
+        return pack(examples, seq_len, sp)
+    raise ValueError(f"layout must be one of {LAYOUTS}, got {layout!r}")
+
+
+def tail_eos_mask(ids, eos_id: int):
+    """[B, L] bool (torch): the EXTRA [EOS] of a row, i.e. every [EOS] after the first one (the example's own [EOS]
+    stays a full-weight target). For packed blocks this marks nothing but repeated [EOS] of later examples, so use it
+    only with the row layout."""
+    is_eos = ids.eq(eos_id)
+    return is_eos & (is_eos.long().cumsum(dim=-1) >= 2)
+
+
 def _prompts_for(cache: SftCache, tok, order: list[int], rng: random.Random, plain_prob: float):
     instrs = [build_instruction(cache.fields[i], rng, plain_prob)[0] for i in order]
     enc = tok.encode_batch([chat_prompt(x) for x in instrs], add_special_tokens=False)
@@ -280,13 +361,15 @@ class PackedSet:
     (`__len__`, `arrays(i) -> (ids int64[L], protect bool[L], n_examples)`), so dlm.train.evaluate works on it."""
 
     def __init__(self, cache: SftCache, tok, seq_len: int = DEFAULT_SEQ_LEN, seed: int = 0,
-                 plain_prob: float = DEFAULT_PLAIN_PROB, limit: int | None = None):
+                 plain_prob: float = DEFAULT_PLAIN_PROB, limit: int | None = None, layout: str = DEFAULT_LAYOUT):
         n = len(cache) if limit is None else min(limit, len(cache))
         order = list(range(n))
         rng = random.Random(f"fixed-{seed}")
         prompts, self.instructions = _prompts_for(cache, tok, order, rng, plain_prob)
         examples = [(p, cache.response(i)) for p, i in zip(prompts, order)]
-        self.ids, self.protect, self.counts, self.dropped = pack(examples, seq_len, cache.sp)
+        self.layout = layout
+        self.ids, self.protect, self.counts, self.dropped = layout_pack(layout, examples, seq_len, cache.sp,
+                                                                        random.Random(f"tail-fixed-{seed}"))
         self.seq_len = seq_len
         self.pad_id = cache.sp["[PAD]"]
         self.examples = n
@@ -311,8 +394,10 @@ class SftStream:
     dlm.train.make_batch(stream, indices, device)."""
 
     def __init__(self, cache: SftCache, tok, seq_len: int = DEFAULT_SEQ_LEN, seed: int = 0,
-                 plain_prob: float = DEFAULT_PLAIN_PROB, chunk_examples: int = CHUNK_EXAMPLES):
-        self.cache, self.tok = cache, tok
+                 plain_prob: float = DEFAULT_PLAIN_PROB, chunk_examples: int = CHUNK_EXAMPLES, layout: str = DEFAULT_LAYOUT):
+        if layout not in LAYOUTS:
+            raise ValueError(f"layout must be one of {LAYOUTS}, got {layout!r}")
+        self.cache, self.tok, self.layout = cache, tok, layout
         self.seq_len, self.seed, self.plain_prob, self.chunk = seq_len, seed, plain_prob, chunk_examples
         self.pad_id = cache.sp["[PAD]"]
         self.n_chunks = -(-len(cache) // chunk_examples)
@@ -331,7 +416,8 @@ class SftStream:
         rng = random.Random(f"prompt-{self.seed}-{epoch}-{c}")
         prompts, _ = _prompts_for(self.cache, self.tok, order, rng, self.plain_prob)
         ex = [(p, self.cache.response(i)) for p, i in zip(prompts, order)]
-        ids, pr, counts, dropped = pack(ex, self.seq_len, self.cache.sp)
+        ids, pr, counts, dropped = layout_pack(self.layout, ex, self.seq_len, self.cache.sp,
+                                               random.Random(f"tail-{self.seed}-{epoch}-{c}"))
         if (epoch, c) not in self._counts:
             self.dropped += dropped
         self._counts[(epoch, c)] = len(counts)

@@ -106,4 +106,13 @@ with tempfile.TemporaryDirectory() as d:
     check(len(lines) == 12 and {l["model"] for l in lines} == {"sft", "rl"} and all("text" in l for l in lines), "samples.jsonl stores every text for blind reading")
     md = (d / "rep_diff" / "report.md").read_text()
     check("RL - SFT" in md and "single-sample" in md and "proxies" in md, "report.md labels the comparison, the single-sample budget and the proxy caveat")
+    check(GenConfig().capacity == 448 and EV.build_parser().parse_args(["--sft", "a", "--rl", "b"]).capacity == 448, "eval default capacity 448")
+    # ---- length vs capacity diagnostic
+    lv = EV.length_vs_window(m, tok, windows=(12, 24), n=2)
+    check([r["window"] for r in lv["rows"]] == [12, 24] and "follows_window" in lv["verdict"], "length_vs_window runs")
+    with contextlib.redirect_stdout(io.StringIO()):
+        rep_l = EV.run_eval(args(rl, d / "rep_len", ["--length-n", "2", "--length-windows", "12,24"]))
+    check(set(rep_l["length_check"]) == {"sft", "rl"} and rep_l["length_check"]["sft"]["n"] == 2, "run_eval adds the length check for both models")
+    check("plain-instruction stories, rl model" in (d / "rep_len" / "report.md").read_text(), "report.md has the length-vs-capacity section")
+    check("length_check" not in rj, "length check is off by default")
 exit_with("test_rl_eval")

@@ -4,8 +4,14 @@ Same loop as dlm/train.py (plain PyTorch, AdamW, warmup + cosine, bf16 on CUDA, 
 and the SFT data from ft_data.py. dlm/ is imported, never modified (that is why this file exists instead of wiring
 `--task sft` into dlm/train.py).
 
-  * Loss: dlm.diffusion.diffusion_loss with the prompt in `protect`: the prompt is never masked and never in the loss;
-    the loss is the ELBO-weighted CE over masked RESPONSE tokens (response = story + <|end|> + [EOS]).
+  * Loss: the ELBO-weighted CE over masked RESPONSE tokens (response = story + <|end|> + [EOS]); the prompt is in
+    `protect`, so it is never masked and never in the loss. With the row layout (default since 2026-12-05, see
+    ft_data.py) the extra [EOS] that fill each row after the story are maskable targets weighted by --eos-tail-weight
+    (default 0.1) in both the numerator and the per-row token count; with weight 1 and no extra [EOS] this is exactly
+    dlm.diffusion.diffusion_loss. Evaluation numbers use tail weight 0: the bound over the story, <|end|> and the first
+    [EOS] only, so they compare with the old packed layout (which had no extra [EOS]).
+  * --layout packed reproduces the original SFT data (whole examples packed + [PAD]); its models end every story at
+    the end of the generation window (see ft_data.py).
   * Recipe (starting points, sweep lr in {2e-5, 5e-5}): peak LR 3e-5 (about 7x below pre-training), 200 warmup steps,
     cosine to 10%, weight decay 0.1 on matrices, clip 1.0, batch 32 blocks, 3,000 steps.
   * Evaluation every --eval-every steps, all with fixed noise (comparable across steps and with the base model):
@@ -43,12 +49,15 @@ from dlm.train import (atomic_save, evenly, evaluate, fmt_time, lr_at, make_amp,
                        rng_state, save_best, set_rng_state)
 import ft_data as D
 import ft_lora as L
-from ft_sample import infer_schedule  # noqa: F401  (re-exported: the base model's noise schedule)
+from ft_sample import base_packing, infer_schedule  # noqa: F401  (re-exported: the base model's schedule / layout)
 
 FT_DIR = _path.FT_DIR
 DLM_ROOT = _path.DLM_ROOT
 RECIPE_KEYS = ("init_from", "steps", "batch_size", "lr", "warmup", "min_lr_ratio", "weight_decay", "beta1", "beta2", "clip",
-               "seq_len", "seed", "schedule", "plain_prob", "lora_r", "lora_alpha", "lora_dropout", "train_examples")
+               "seq_len", "seed", "schedule", "plain_prob", "lora_r", "lora_alpha", "lora_dropout", "train_examples",
+               "layout", "eos_tail_weight")
+RECIPE_DEFAULTS = {"layout": "packed", "eos_tail_weight": 1.0}  # what a recipe saved before these keys existed meant
+EVAL_TAIL_WEIGHT = 0.0  # evaluation: story + <|end|> + first [EOS] only
 EVAL_BLOCKS = 256
 
 
@@ -64,7 +73,60 @@ def trainable_groups(model, weight_decay: float):
 
 
 def recipe_of(a, cfg) -> dict:
-    return {**{k: getattr(a, k) for k in RECIPE_KEYS}, "model": cfg.to_dict()}
+    return {**{k: getattr(a, k, RECIPE_DEFAULTS.get(k)) for k in RECIPE_KEYS}, "model": cfg.to_dict()}
+
+
+def recipe_diff(saved: dict, recipe: dict) -> set:
+    saved = {**RECIPE_DEFAULTS, **saved}
+    return {k for k in recipe if saved.get(k) != recipe[k]}
+
+
+def sft_loss_sums(model, ids, protect, cfg, t, schedule: str, gen, eos_id: int, tail_weight: float):
+    """Per-row (weighted CE sum over masked tokens, weighted maskable-token count): dlm.diffusion.loss_sums with an
+    extra per-token weight `tail_weight` on the row's extra [EOS] (ft_data.tail_eos_mask), 1 elsewhere."""
+    noised, masked, maskable = df.corrupt(ids, protect, cfg.mask_id, cfg.pad_id, t, schedule, gen)
+    logits = model(noised)
+    ce = torch.nn.functional.cross_entropy(logits[masked].float(), ids[masked], reduction="none")
+    tok_w = torch.where(D.tail_eos_mask(ids, eos_id), torch.full_like(ids, tail_weight, dtype=torch.float32),
+                        torch.ones_like(ids, dtype=torch.float32))
+    w = df.elbo_weight(t, schedule).to(ids.device)
+    row = torch.arange(ids.shape[0], device=ids.device)[:, None].expand_as(masked)[masked]
+    num = torch.zeros(ids.shape[0], device=ids.device).index_add_(0, row, ce * w[row] * tok_w[masked])
+    return num, (maskable.float() * tok_w).sum(1)
+
+
+def sft_loss(model, ids, protect, cfg, schedule: str, gen, eos_id: int, tail_weight: float, row_weighted: bool = False):
+    """Training loss: mean over rows of weighted CE / weighted maskable count (t stratified, as dlm.diffusion).
+    row_weighted (row layout): a weighted mean with the rows' Q(n) weights (ft_data.row_weights), which makes the story
+    length independent of the visible length the model is shown."""
+    t = df.sample_t(ids.shape[0], gen, stratified=True)
+    num, den = sft_loss_sums(model, ids, protect, cfg, t, schedule, gen, eos_id, tail_weight)
+    per_row = num / den.clamp_min(1.0)
+    if not row_weighted:
+        return per_row.mean()
+    w = D.row_weights(ids, eos_id).to(per_row.dtype)
+    return (per_row * w).sum() / w.sum()
+
+
+def sft_evaluate(model, blocks, indices, cfg, device, amp, eos_id: int, tail_weight: float = EVAL_TAIL_WEIGHT,
+                 schedule: str = "linear", seed: int = 12345, batch_size: int = 32) -> float:
+    """dlm.train.evaluate (fixed t per block, own generator) with the tail weight: per-token bound."""
+    was_training = model.training
+    model.eval()
+    g = torch.Generator().manual_seed(seed)
+    n = len(indices)
+    tot_num = tot_den = 0.0
+    with torch.no_grad():
+        for a in range(0, n, batch_size):
+            idx = indices[a:a + batch_size]
+            ids, protect = make_batch(blocks, idx, device)
+            t = (torch.arange(a, a + len(idx), dtype=torch.float32) + 0.5) / n
+            with amp():
+                num, den = sft_loss_sums(model, ids, protect, cfg, t, schedule, g, eos_id, tail_weight)
+            tot_num += float(num.sum())
+            tot_den += float(den.sum())
+    model.train(was_training)
+    return tot_num / max(tot_den, 1.0)
 
 
 def export_model(model):
@@ -116,9 +178,11 @@ def write_live(out: Path, history: list) -> None:
 
 
 def eval_all(model, sets: dict, cfg, device, amp) -> dict:
-    """{"val", "train_eval", "uncond"?}: fixed-noise per-token bounds (linear schedule, so they are comparable)."""
-    out = {"val": evaluate(model, sets["val"], evenly(len(sets["val"]), EVAL_BLOCKS), cfg, device, amp),
-           "train_eval": evaluate(model, sets["train_eval"], evenly(len(sets["train_eval"]), EVAL_BLOCKS), cfg, device, amp)}
+    """{"val", "train_eval", "uncond"?}: fixed-noise per-token bounds (linear schedule, so they are comparable). The SFT
+    bounds leave out the row layout's extra [EOS] (weight 0)."""
+    eos = sets["eos_id"]
+    out = {"val": sft_evaluate(model, sets["val"], evenly(len(sets["val"]), EVAL_BLOCKS), cfg, device, amp, eos),
+           "train_eval": sft_evaluate(model, sets["train_eval"], evenly(len(sets["train_eval"]), EVAL_BLOCKS), cfg, device, amp, eos)}
     if sets.get("uncond") is not None:
         out["uncond"] = evaluate(model, sets["uncond"], evenly(len(sets["uncond"]), EVAL_BLOCKS), cfg, device, amp)
     return out
@@ -129,14 +193,17 @@ def load_sets(a, tok, cfg) -> tuple[D.SftStream, dict]:
     cache_va = D.SftCache(a.cache, "valid")
     if cache_tr.sp["[MASK]"] != cfg.mask_id or cache_tr.sp["[PAD]"] != cfg.pad_id:
         raise SftError("special-token ids in the cache differ from the model config: rebuild the cache with the model's tokenizer")
-    stream = D.SftStream(cache_tr, tok, a.seq_len, a.seed, a.plain_prob)
-    sets = {"val": D.PackedSet(cache_va, tok, a.seq_len, seed=0, plain_prob=a.plain_prob, limit=a.val_examples),
-            "train_eval": D.PackedSet(cache_tr, tok, a.seq_len, seed=0, plain_prob=a.plain_prob, limit=a.val_examples),
-            "uncond": None}
+    layout = getattr(a, "layout", "packed")
+    stream = D.SftStream(cache_tr, tok, a.seq_len, a.seed, a.plain_prob, layout=layout)
+    sets = {"val": D.PackedSet(cache_va, tok, a.seq_len, seed=0, plain_prob=a.plain_prob, limit=a.val_examples, layout=layout),
+            "train_eval": D.PackedSet(cache_tr, tok, a.seq_len, seed=0, plain_prob=a.plain_prob, limit=a.val_examples, layout=layout),
+            "uncond": None, "eos_id": cache_tr.sp["[EOS]"]}
     pre = Path(a.pretrain_cache).expanduser() if a.pretrain_cache else None
     if pre is not None and (pre / "tokens_manifest.json").is_file():
-        from dlm.data import StoryBlocks
-        sets["uncond"] = StoryBlocks(pre, "validation", a.seq_len)
+        from dlm.data import make_blocks
+        packing = base_packing(a.init_from)
+        sets["uncond"] = make_blocks(packing, pre, "validation", a.seq_len)
+        print(f"forgetting guard: pre-training validation on the base model's {packing!r} layout", flush=True)
     else:
         print("forgetting guard OFF: no pre-training token cache (pass --pretrain-cache DIR, default DLM/data/tokens)", flush=True)
     return stream, sets
@@ -173,9 +240,11 @@ def run_sft(a, out: Path, tok) -> dict:
     resume_path = out / "resume.pt"
     if a.resume and resume_path.exists():
         ck = torch.load(resume_path, map_location="cpu", weights_only=False)
-        diff = {k for k in recipe if ck["recipe"].get(k) != recipe[k]}
+        diff = recipe_diff(ck["recipe"], recipe)
         if diff:
-            raise SystemExit(f"Refusing to resume: recipe differs from the checkpoint in {sorted(diff)}")
+            hint = (" (a run made before --layout existed is a 'packed' run: add --layout packed --eos-tail-weight 1)"
+                    if "layout" in diff and "layout" not in ck["recipe"] else "")
+            raise SystemExit(f"Refusing to resume: recipe differs from the checkpoint in {sorted(diff)}{hint}")
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["optimizer"])
         history, start = ck["history"], ck["step"]
@@ -207,7 +276,8 @@ def run_sft(a, out: Path, tok) -> dict:
             g["lr"] = lr
         ids, protect = make_batch(stream, list(range(step * a.batch_size, (step + 1) * a.batch_size)), device)
         with amp():
-            loss = df.diffusion_loss(model, ids, protect, cfg.mask_id, cfg.pad_id, a.schedule, gen)
+            loss = sft_loss(model, ids, protect, cfg, a.schedule, gen, sets["eos_id"], getattr(a, "eos_tail_weight", 1.0),
+                            row_weighted=getattr(a, "layout", "packed") == "row")
         opt.zero_grad(set_to_none=True)
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], a.clip)
@@ -253,7 +323,7 @@ def run_sft(a, out: Path, tok) -> dict:
         return {"step": end, "final": False, "history": history}
 
     ex_model = export_model(model)
-    full_val = evaluate(ex_model, sets["val"], list(range(len(sets["val"]))), cfg, device, amp)
+    full_val = sft_evaluate(ex_model, sets["val"], list(range(len(sets["val"]))), cfg, device, amp, sets["eos_id"])
     final_u = None
     if sets.get("uncond") is not None:
         final_u = evaluate(ex_model, sets["uncond"], evenly(len(sets["uncond"]), a.final_uncond_blocks), cfg, device, amp)
@@ -264,7 +334,7 @@ def run_sft(a, out: Path, tok) -> dict:
         shutil.copytree(a.tokenizer_dir, final / "tokenizer", dirs_exist_ok=True)
     (final / "history.json").write_text(json.dumps(history, indent=1) + "\n")
     base0 = next((h for h in history if h.get("base")), None)
-    info = {"task": "sft", "recipe": recipe, "init_from": str(init), "device": device, "precision": precision,
+    info = {"task": "sft", "recipe": recipe, "base_packing": base_packing(init), "init_from": str(init), "device": device, "precision": precision,
             "parameters": ex_model.num_parameters(), "trainable_parameters": n_trainable or ex_model.num_parameters(),
             "seconds": round(elapsed, 1), "final_val_bound": full_val, "final_uncond_bound": final_u, "base_eval": base0,
             "best": best, "torch": torch.__version__,
@@ -302,6 +372,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--schedule", choices=("auto", "linear", "cosine"), default="auto", help="noise schedule; auto = the base model's")
     p.add_argument("--plain-prob", type=float, default=D.DEFAULT_PLAIN_PROB, help="share of examples with the plain pre-training prompt")
+    p.add_argument("--layout", choices=D.LAYOUTS, default=D.DEFAULT_LAYOUT,
+                   help="row (default): one example per row + masked [EOS] up to a random visible end; packed: the old layout")
+    p.add_argument("--eos-tail-weight", type=float, default=0.1, help="row layout: loss weight of the extra [EOS] after a story")
     p.add_argument("--val-examples", type=int, default=5000, help="examples in the fixed SFT validation / train-eval sets")
     p.add_argument("--final-uncond-blocks", type=int, default=2048)
     p.add_argument("--gate-uncond-max", type=float, default=5.5,

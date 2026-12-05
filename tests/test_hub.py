@@ -133,6 +133,22 @@ def main():
            "the model card names the default unmasking schedule")
         ok(hub.sampling_schedule(None) == hub.sampling_schedule({}) == hub.sampling_schedule({"recipe": {}}) == hub.sampling_schedule({"recipe": {"schedule": "weird"}}) == "linear",
            "no run_info, no recipe or an unknown schedule falls back to linear")
+        # the card names the block layout: a run without `packing` is a story-layout run and carries the length flaw
+        card_story = (out / "README.md").read_text()
+        ok("Known flaw" in card_story and "| Block layout | story |" in card_story, "story-layout card warns that length follows the window")
+        run_s = root / "run_stream"
+        shutil.copytree(run, run_s)
+        (run_s / "final" / "run_info.json").write_text(json.dumps({"recipe": dict(RECIPE, packing="stream", crop_prob=0.01, init_from=None),
+                                                                   "device": "cuda", "precision": "bf16", "seconds": 6300.0, "steps_per_second": 3.17}))
+        (run_s / "eval" / "report.json").write_text(json.dumps({**REPORT, "likelihood": {**REPORT["likelihood"], "stream_layout": {
+            "nats_per_token": 2.6, "unigram_baseline_nats_per_token": 5.87, "blocks": 9700}},
+            "length_check": {"rows": [{"window": 256, "median": 190, "edge_share": 0.02}, {"window": 480, "median": 198, "edge_share": 0.0}],
+                             "verdict": {"follows_window": False}}}))
+        card_stream = (Path(hub.prepare_folder(run_s, root / "hub_stream", "u/stream-model")["out"]) / "README.md").read_text()
+        ok("Known flaw" not in card_stream and "| Block layout | stream |" in card_stream and "token stream" in card_stream,
+           "stream-layout card describes LLaDA's layout and has no length flaw")
+        ok("does not follow the window" in card_stream and "| 480 | 198 | 0% |" in card_stream and "2.600 nats per token" in card_stream,
+           "the card shows the length check and the stream-layout bound")
 
         # ---- the model card
         from huggingface_hub import ModelCard

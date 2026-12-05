@@ -13,6 +13,9 @@ instruction as the same protected prefix, it just was never trained to use it. C
 Also per condition: finished rate, length, distinct-n and repetition rate (reused from dlm.evaluate), and the
 unconditional validation bound (forgetting guard) when the pre-training token cache is available. BadEnding / MoralValue /
 Twist adherence needs a judge (TinyStories "GPT-Eval"); none is called here (it would send stories to an external service).
+Length vs window (dlm.evaluate.length_check, both models, plain instruction, the same seeds at every window): a model
+trained on the old packed SFT layout (or a base pre-trained on story blocks) ends its story at the window edge, because
+the end of the visible data was the only end it saw; --length-n 0 skips it.
 Outputs: <out>/control_report.json, control_report.md, control_samples.md.
 """
 from __future__ import annotations
@@ -31,7 +34,7 @@ import torch
 
 import ft_data as D
 import ft_sample as S
-from dlm.evaluate import distinct_n, length_stats, repetition_rate
+from dlm.evaluate import LENGTH_WINDOWS, distinct_n, length_check, length_stats, render_length_check, repetition_rate
 from dlm.model import load_model
 from dlm.train import evenly, make_amp, pick_device
 
@@ -149,7 +152,12 @@ def render_markdown(rep: dict) -> str:
     if rep.get("uncond"):
         u = rep["uncond"]
         L += ["", "## Forgetting guard (plain-prompt validation bound, nats/token, lower is better)", "",
-              f"base {u['base']:.4f} | SFT {u['sft']:.4f} | drift {u['sft'] - u['base']:+.4f}"]
+              f"base {u['base']:.4f} | SFT {u['sft']:.4f} | drift {u['sft'] - u['base']:+.4f}"
+              + (f" (on the base model's {rep['uncond_layout']!r} pre-training layout)" if rep.get("uncond_layout") else "")]
+    for name, lc in (rep.get("length_check") or {}).items():
+        part = render_length_check(lc)
+        part[1] = part[1].replace("unconditional Stories", f"plain-instruction stories, {name} model")
+        L += part
     L += ["", "BadEnding / MoralValue / Twist adherence is not measured here (needs a judge). The summary metric is a weak lexical proxy.",
           "Read `control_samples.md` before trusting any number."]
     return "\n".join(L) + "\n"
@@ -164,17 +172,29 @@ def render_samples(rep: dict, prompts: dict, k: int = 3) -> str:
     return "\n".join(out)
 
 
-def uncond_bounds(models: dict, pre_cache: Path | None, seq_len: int, device: str, blocks: int = 512):
+def uncond_bounds(models: dict, pre_cache: Path | None, seq_len: int, device: str, blocks: int = 512,
+                  packing: str = "story"):
+    """Plain-prompt validation bound of each model on the base model's pre-training layout (`packing`)."""
     if pre_cache is None or not (Path(pre_cache) / "tokens_manifest.json").is_file():
         return None
-    from dlm.data import StoryBlocks
+    from dlm.data import make_blocks
     from dlm.evaluate import elbo_bound
-    sb = StoryBlocks(pre_cache, "validation", seq_len)
+    sb = make_blocks(packing, pre_cache, "validation", seq_len)
     amp, _ = make_amp(device, "auto")
     out = {}
     for name, m in models.items():
         out[name] = elbo_bound(m, sb, m.config, device, amp, evenly(len(sb), blocks))["nats_per_token"]
     return out
+
+
+def sft_length_check(model, tok, windows=LENGTH_WINDOWS, n: int = 30, schedule: str = "linear",
+                     temperature: float = 0.8, seed0: int = 7000) -> dict:
+    """Stories for the plain instruction at each window (max_new_tokens), seeds seed0 + i at every window."""
+    def gen(w, i):
+        r = S.generate_story(model, tok, D.PLAIN_INSTRUCTION, seed=seed0 + i, max_new_tokens=w,
+                             temperature=temperature, schedule=schedule)
+        return r["end_index"], r["gen_len"]
+    return length_check(gen, windows, n)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -192,6 +212,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--steps", type=int, default=None, help="total sampler steps per story (default: 1 token per step)")
     p.add_argument("--schedule", choices=("auto", "linear", "cosine"), default="auto", help="sampling noise schedule; auto = the one the model was trained with")
     p.add_argument("--device", default="auto")
+    p.add_argument("--length-windows", default=",".join(map(str, LENGTH_WINDOWS)),
+                   help="comma list of max_new_tokens for the length-vs-window check")
+    p.add_argument("--length-n", type=int, default=30, help="stories per window and model for that check (0 = skip)")
     return p
 
 
@@ -219,8 +242,16 @@ def main(argv=None) -> int:
         r = run_model(m, tok, prompts, a.seed, gen_kwargs)
         rep[name] = {c: {"agg": v["agg"]} for c, v in r.items()}
         texts[name] = {c: v["texts"] for c, v in r.items()}
-    u = uncond_bounds(models, a.pretrain_cache, models["base"].config.seq_len, device)
+    packing = S.base_packing(a.base)
+    u = uncond_bounds(models, a.pretrain_cache, models["base"].config.seq_len, device, packing=packing)
     rep["uncond"] = u
+    rep["uncond_layout"] = packing
+    if a.length_n > 0:
+        windows = [int(x) for x in str(a.length_windows).split(",") if x.strip()]
+        rep["length_check"] = {}
+        for name, m in models.items():
+            print(f"[{name}] length vs window {windows} ...", flush=True)
+            rep["length_check"][name] = sft_length_check(m, tok, windows, a.length_n, a.schedule, a.temperature)
     out = (a.out or Path(a.sft).parent / "control_eval").expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
     (out / "control_report.json").write_text(json.dumps(rep, indent=2) + "\n")

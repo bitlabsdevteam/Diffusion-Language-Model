@@ -68,6 +68,16 @@ The repo on GitHub must contain `rl-training/` (it is not committed yet); otherw
 
 The SFT model neither saturates nor fails the task, so group-relative advantages carry signal. Doubling denoising steps did not help coverage, so 64 stays the default.
 Stories average 253 tokens at capacity 256 (they fill the window; 31/32 end on punctuation) and `unfinished` is rare (3%), so the unfinished penalty is almost inert at this capacity.
+That "fills the window" is the **length leak** (found 2026-12-05): the base was pre-trained on story blocks and the SFT model on packed blocks, so both end at the edge of the canvas whatever its size.
+
+## Response capacity and the length leak (changed 2026-12-05)
+
+- Defaults are now **448 response slots and 112 steps** (were 256 / 64). 448 is far above real story length (median 198 tokens, p90 333), so no real story has to be cut, and it leaves 64 window slots for the prompt. With a capacity that cuts stories, the unfinished penalty would reward "end before the last `[MASK]`", which teaches the window-length habit again.
+- `--steps 0` (the default) means 8 steps per 32-token decoding block (`rl_rollout.steps_for`): 112 at 448, the same density as 64 at 256. A fixed total would make the sampler coarser at larger capacities, so RL would optimise a different policy from the one being evaluated.
+- Cost: rollouts stop after the decoding block holding the end token, so the number of calls follows story length. But every call, and the scorer's forward and backward pass, works on the full prefix + capacity canvas. Expect about 1.7x the time per update and more activation memory than at 256 slots.
+- `train` warns when the SFT checkpoint was not trained on the row layout, and notes when its base was not pre-trained on stream blocks. Both layouts are recorded in `run_info.json` (`sft_layout`, `base_packing`). The forgetting guard evaluates on the base's own layout. The SFT replay (`--lambda-sft`) uses the SFT model's layout and tail weight.
+- A run started under the old defaults refuses to resume with the new ones; the message says to add `--capacity 256 --steps 64`.
+- `eval --length-n N` adds a length-vs-capacity check (plain prompt, 128/256/480 slots, one token per step, the same seeds) for both models.
 Visible text quality is low (repeated phrases, fragments) at 4 tokens/step; coverage is a proxy, read samples before trusting it. Outputs were written to `reports/audit_sft*/` (deleted from the Mac on 2026-12-01 to free disk space; re-run `audit` to regenerate).
 
 ## Pilot run on the real SFT model (debugging budget, not a convergence study)

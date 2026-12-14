@@ -1,18 +1,18 @@
-# Diffusion Language Model from Scratch: an Open Course
+# Diffusion Language Model from Scratch: An Open Course
 
-**An open-course project on building a Diffusion Language Model (DLM) from scratch.** It covers pre-training with
-**linear and cosine masking schedules**, unmasking at inference, fine-tuning (SFT and RL), and a DLM **inference stack**.
-All of it is plain PyTorch with its own tokenizer and its own weights, and none of it starts from a pretrained checkpoint.
+**An open course on building a diffusion language model (DLM) from scratch.** It covers pre-training with **linear and
+cosine masking schedules**, unmasking at inference, fine-tuning (SFT and RL), and a DLM **inference stack**. Everything
+is written in plain PyTorch with its own tokenizer and its own weights; nothing starts from a pretrained checkpoint.
 
 Most language models write text left to right, one token at a time. A masked diffusion language model works another way.
 It starts from a response that is entirely `[MASK]` and fills it in over several denoising steps, committing its most
-confident predictions first and in any order. This repository builds such a model step by step, in the style of
-[LLaDA](https://arxiv.org/abs/2502.09992), at a scale that trains on one rented GPU (35.8M parameters, trained on
+confident predictions first, in any order. This repository builds such a model step by step, in the style of
+[LLaDA](https://arxiv.org/abs/2502.09992), small enough to train on a single rented GPU (35.8M parameters, trained on
 [TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories)). Every stage is a module you can read, run and
 test.
 
-> **Why this exists.** The long-term goal is research and development on diffusion language models: to understand them
-> end to end, share what we learn in the open, and work toward a groundbreaking DLM. This course is the foundation. If
+> **Why this exists.** The long-term goal is research and development in diffusion language models: to understand them
+> end to end, to share what we learn openly, and work toward a groundbreaking DLM. This course is the foundation. If
 > you are interested in DLMs, star the repo or open an issue.
 
 ```
@@ -51,14 +51,14 @@ smoke runs.
 | Generation | one token per forward pass, in order | start fully masked, unmask over several steps, in any order |
 | Loss | cross-entropy on the next token | cross-entropy on masked positions, ELBO-weighted (a bound on likelihood) |
 
-The architecture comparison in [`architecuture_compare.md`](architecuture_compare.md) and
-[`docs/figures/`](docs/figures/) has diagrams.
+For diagrams, see the architecture comparison in [`architecuture_compare.md`](architecuture_compare.md) and the
+figures in [`docs/figures/`](docs/figures/).
 
 ---
 
 ## Syllabus
 
-Each module is one file with offline tests. Run everything from the repo root with `python run.py <command>`, and add
+Each module has its own code and offline tests. Run everything from the repo root with `python run.py <command>`, and add
 `--help` to any command to see its options.
 
 | # | Module | What you learn | Code | Command |
@@ -93,19 +93,20 @@ p(t) = (1 - 1e-3) * s(t) + 1e-3          linear:  s(t) = t
 
 The loss is cross-entropy on the masked tokens, weighted by `p'(t) / p(t)`, which makes it an ELBO bound on the
 likelihood. Time is stratified across the batch to keep the variance down. `[PAD]` is never masked. With the default
-`--packing stream` layout (LLaDA-style), every other token can be masked. The older `--packing story` layout and SFT
+`--packing stream` layout (LLaDA-style), all other tokens can be masked. The older `--packing story` layout and SFT
 also protect the prompt and header. Pick the schedule with `python run.py pretrain --schedule linear|cosine`.
 
 **Inference (unmasking).** The answer window starts as all `[MASK]`. It is decoded in semi-autoregressive blocks of 32
 tokens, left to right. Inside a block, every step commits the most confident still-masked predictions, and a token
 never changes once it is committed. The number committed per step follows the unmasking schedule set by `--schedule`
-(default `linear`; pass the schedule the model was trained with), and `--steps` trades quality for speed. `--trace` prints the denoising process and `--gif` animates it.
+(default `linear`; pass the schedule the model was trained with), and `--steps` trades quality for speed. `--trace`
+prints the denoising process, and `--gif` animates it.
 
 **A gotcha worth knowing.** The two "cosine schedules" in the literature are mirror images of each other. MaskGIT and MD4
 use `sin(pi*u/2)`, with a mean mask rate of 0.64, and this repo uses that one. The MDLM code uses `1 - cos(pi*u/2)`, with
 a mean mask rate of 0.36. Results from one do not transfer to the other. Do not expect the cosine schedule to lower the
 validation bound either: the bound is schedule-invariant in theory. The expected gain is sample quality per sampling
-step, which `python run.py eval --sweep` measures (tokens per step x block or global decoding x linear or cosine).
+step, which `python run.py eval --sweep` measures (tokens per step × block or global decoding × linear or cosine schedule).
 
 ---
 
@@ -113,7 +114,7 @@ step, which `python run.py eval --sweep` measures (tokens per step x block or gl
 
 - **SFT** ([`fine-tuning/`](fine-tuning/README.md)): this follows LLaDA's recipe. The prompt is never masked and the
   loss is computed on the response only. The model learns TinyStories-Instruct-style controls: words it must use,
-  features (Dialogue, Twist, BadEnding...), a summary, or a sentence that must appear. A 36M model with a TinyStories
+  features (Dialogue, Twist, BadEnding, ...), a summary, or a sentence that must appear. A 36M-parameter model with a TinyStories
   vocabulary cannot become a general chat assistant, so we do not pretend it is one.
 - **RL** ([`rl-training/`](rl-training/README.md)): a diffu-GRPO surrogate (as in d1) on top of the SFT model, with a
   word-coverage reward. The design and its caveats are in [`RL_training.md`](RL_training.md).
@@ -122,8 +123,7 @@ step, which `python run.py eval --sweep` measures (tokens per step x block or gl
 
 [`infra/`](infra/README.md) serves the model with **this project's own sampler behind FastAPI**, in a Docker
 container on an EC2 GPU (T4). The model is stored in S3 under an immutable version folder and checked by SHA-256 at
-every start, and access is through
-an SSM tunnel with no inbound ports. The API offers `/generate`, an OpenAI-style `/v1/chat/completions` (blocking,
+every start; access goes through an SSM tunnel with no inbound ports. The API offers `/generate`, an OpenAI-style `/v1/chat/completions` (blocking,
 streamed, or "diffusing" so you can watch the text denoise), and a browser demo. **Why not vLLM or SGLang?** Those
 engines serve diffusion models with block-causal attention and a KV cache. This model is fully bidirectional and
 re-runs the whole window at every step, so they would compute something different from what it was trained on. The
@@ -148,11 +148,11 @@ The trained weights are not public yet.
 
 ## Roadmap: where this is going
 
-1. Retrain base, then SFT, then RL with the length-leak fix, and finish a full-length pre-training run.
-2. Run the schedule ablation properly: training schedule x sampling schedule, with block decoding on and off.
+1. Retrain the base model, SFT and RL, in that order, with the length-leak fix, and finish a full-length pre-training run.
+2. Run the schedule ablation properly: training schedule × sampling schedule, with block decoding on and off.
 3. Faster decoding: threshold commit, token editing (LLaDA2.1-style), batching and CUDA graphs in the server.
 4. Scale beyond TinyStories: larger data, larger models, and a general instruction-tuned DLM.
-5. Open research: we want DLMs to be competitive with autoregressive models, and to find out where diffusion wins.
+5. Open research: make DLMs competitive with autoregressive models, and find out where diffusion wins.
 
 Contributions, questions and paper suggestions are welcome through
 [GitHub Issues](https://github.com/bitlabsdevteam/Diffusion-Language-Model/issues).
@@ -160,7 +160,7 @@ Contributions, questions and paper suggestions are welcome through
 ## Further reading in this repo
 
 - [`PRD.md`](PRD.md): the phased plan, with every design decision and its reasoning
-- [`GLOSSARY.md`](GLOSSARY.md): the terms used throughout (Block, Protected token, Decoding block...)
+- [`GLOSSARY.md`](GLOSSARY.md): the terms used throughout (Block, Protected token, Decoding block, ...)
 - [`reports/Time embedding in masked diffusion.md`](reports/Time%20embedding%20in%20masked%20diffusion.md): why the model has no time embedding
 
 ## References
